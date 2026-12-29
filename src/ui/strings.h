@@ -222,6 +222,10 @@ typedef enum {
     S_RESTART_MANUALLY,
     S_BUILD_NUMBER,            /* %d = a build number */
     S_BUILD_LOCAL,
+    /* The console would not let the app replace its own files: the package
+     * was saved instead. %s = where (ux0:data/ViTube/ViTube.vpk). */
+    S_UPDATE_DOWNLOADED,
+    S_UPDATE_INSTALL_WITH_VITASHELL,
 
     VT_STR_COUNT
 } VtStringId;

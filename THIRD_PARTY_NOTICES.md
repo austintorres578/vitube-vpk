@@ -17,6 +17,7 @@ named here.
 | zlib, Zstandard | zlib licence, BSD-3-Clause | https://zlib.net, https://github.com/facebook/zstd |
 | certifi root-CA bundle (`external/vita-https/src/ca_bundle.c`) | MPL-2.0 | see `external/vita-https/CA_BUNDLE_PROVENANCE.md` |
 | jansson (`external/jansson`) | MIT | https://github.com/akheron/jansson |
+| QuickJS (`external/quickjs`), commit `f0fd61a8dcbd85ab6cacd6fb48bef919c0bb6930`, with the Vita changes listed in `external/quickjs/VITUBE.md` | MIT | https://github.com/bellard/quickjs |
 | DejaVu Sans (`assets/font.ttf`) | Bitstream Vera / DejaVu licence | `assets/FONT-LICENSE.txt` |
 | Noto Emoji (`assets/emoji.ttf`) | OFL-1.1 | `assets/EMOJI-LICENSE.txt` |
 | vita2d, VitaSDK | MIT / respective licences | https://vitasdk.org |

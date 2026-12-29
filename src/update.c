@@ -220,14 +220,34 @@ static unsigned char *zip_read(const unsigned char *zip, size_t len,
     return out;
 }
 
-/* Names that must not be written: anything escaping the app folder, and the
- * package metadata the system manages itself. */
+/* Names that must not be written: anything escaping the app folder, and all
+ * of sce_sys/. The system manages that folder (the console refused to create
+ * a file in it, 0x8001000D = permission denied, measured 2026-12-29), and
+ * nothing in it changes between builds: param.sfo carries the same version
+ * and the icon is the same picture. */
 static int entry_allowed(const char *name) {
     if (!name[0] || name[0] == '/' || strchr(name, ':') || strchr(name, '\\'))
         return 0;
     if (strstr(name, "..")) return 0;
-    if (strncmp(name, "sce_sys/package/", 16) == 0) return 0;
+    if (strncmp(name, "sce_sys/", 8) == 0) return 0;
     return 1;
+}
+
+/* The fallback when the console will not let the app replace its own files:
+ * the downloaded package goes to the data folder, to install with VitaShell. */
+#define VT_SAVED_VPK VITUBE_DATA_DIR "/ViTube.vpk"
+
+static int write_file(const char *path, const unsigned char *data,
+                      uint32_t size);
+
+const char *vt_update_saved_path(void) { return VT_SAVED_VPK; }
+
+static int save_vpk(const char *data, size_t len) {
+    int r = write_file(VT_SAVED_VPK, (const unsigned char *)data,
+                       (uint32_t)len);
+    vt_log("update: saved the package to " VT_SAVED_VPK " for a manual "
+           "install: %s", r == 0 ? "ok" : "FAILED");
+    return r;
 }
 
 /* --- writing ----------------------------------------------------------- */
@@ -323,6 +343,7 @@ int vt_update_install(const vt_update_info_t *info, volatile int *cancel) {
      *    failure here leaves it exactly as it was. */
     char path[256];
     int staged = 0;
+    int refused = 0;   /* the console would not let us write a file */
     ret = 0;
     for (int i = 0; i < count && ret == 0; i++) {
         zip_entry_t *z = &entries[i];
@@ -341,13 +362,13 @@ int vt_update_install(const vt_update_info_t *info, volatile int *cancel) {
         snprintf(path, sizeof path, VT_APP_DIR "/%s.new", z->name);
         if (write_file(path, data, z->size) < 0) {
             set_error("could not write %s", z->name);
+            refused = 1;
             ret = -1;
         } else {
             staged++;
         }
         free(data);
     }
-    http_buf_free(&buf);
     vt_log("update: staged %d files (ret=%d)", staged, ret);
 
     /* 4. Swap them in, eboot.bin last so a failure before it leaves the
@@ -398,11 +419,18 @@ int vt_update_install(const vt_update_info_t *info, volatile int *cancel) {
     }
     free(entries);
     vt_log("update: swapped %d files, %d failed", swapped, failed);
-    if (ret != 0) return -1;
-    if (failed) {
-        set_error("%s", "some files could not be replaced");
+    if (refused || failed) {
+        /* The app may not replace its own files here: hand the package to
+         * the user instead. Already-swapped assets are harmless either
+         * way, the program itself (swapped last) is still the old one. */
+        int saved = save_vpk(buf.data, buf.len);
+        http_buf_free(&buf);
+        if (saved == 0) return 1;
+        set_error("%s", "could not save the package");
         return -1;
     }
+    http_buf_free(&buf);
+    if (ret != 0) return -1;
     vt_log("update: build %d installed over build %d", info->latest_build,
            VITUBE_BUILD_NUMBER);
     return 0;

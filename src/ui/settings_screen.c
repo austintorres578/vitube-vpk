@@ -115,6 +115,13 @@ static void install_update(void) {
         vt_ui_toast(vt_str(S_UPDATE_FAILED), vt_update_last_error(), 180);
         return;
     }
+    if (ret == 1) {
+        char line[160];
+        snprintf(line, sizeof line, vt_str(S_UPDATE_INSTALL_WITH_VITASHELL),
+                 vt_update_saved_path());
+        vt_ui_toast(vt_str(S_UPDATE_DOWNLOADED), line, 420);
+        return;
+    }
     vt_ui_toast(vt_str(S_UPDATE_INSTALLED), vt_str(S_RESTARTING), 90);
     vt_update_relaunch();
     /* Still here: the relaunch was refused. The new files are in place, so

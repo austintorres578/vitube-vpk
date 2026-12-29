@@ -22,9 +22,14 @@ int vt_update_current_build(void);
 int vt_update_check(vt_update_info_t *out, volatile int *cancel);
 
 /* Downloads info->vpk_url and installs it over the running app. 0 when every
- * file is in place, <0 otherwise. Blocking; *cancel = 1 aborts before any
- * file of the installed app is touched. */
+ * file is in place; 1 when the console would not let the app replace its own
+ * files and the package was saved to vt_update_saved_path() instead, for the
+ * user to install with VitaShell; <0 on failure. Blocking; *cancel = 1
+ * aborts before any file of the installed app is touched. */
 int vt_update_install(const vt_update_info_t *info, volatile int *cancel);
+
+/* Where vt_update_install puts the package when it returns 1. */
+const char *vt_update_saved_path(void);
 
 /* Restarts the app from its (new) eboot.bin. Only returns if that failed. */
 void vt_update_relaunch(void);

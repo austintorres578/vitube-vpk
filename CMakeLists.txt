@@ -194,6 +194,7 @@ vita_create_vpk(ViTube.vpk ${VITA_TITLEID} ${CMAKE_CURRENT_BINARY_DIR}/${PROJECT
   FILE external/vita-https/licenses/certifi-MPL-2.0.txt licenses/certifi-MPL-2.0.txt
   FILE assets/FONT-LICENSE.txt licenses/FONT-LICENSE.txt
   FILE assets/EMOJI-LICENSE.txt licenses/EMOJI-LICENSE.txt
+  FILE external/quickjs/LICENSE licenses/QuickJS-MIT.txt
   # DejaVu Sans, loaded from app0:font.ttf. Bundled because the system PGF/PVF
   # fonts cannot render crisply at more than one size (see ui.c); licence in
   # assets/FONT-LICENSE.txt.

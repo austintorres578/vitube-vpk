@@ -194,4 +194,6 @@ const char *const vt_strings_es[VT_STR_COUNT] = {
     [S_RESTART_MANUALLY] = "Cierra y vuelve a abrir ViTube",
     [S_BUILD_NUMBER] = "build %d",
     [S_BUILD_LOCAL] = "build local",
+    [S_UPDATE_DOWNLOADED] = "Actualización descargada",
+    [S_UPDATE_INSTALL_WITH_VITASHELL] = "Instálala con VitaShell: %s",
 };
