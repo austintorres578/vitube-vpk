@@ -160,6 +160,12 @@ static int resolve_hd(const char *video_id, volatile int *cancel, char *url,
     yt_sabr_t *sabr = malloc(sizeof *sabr);
     int have_sabr = sabr && yt_sabr_get(video_id, sabr) == 0;
     free(sabr);
+    if (have_sabr && !vt_sabr_hd_available()) {
+        if (reason_cap)
+            snprintf(reason, reason_cap, "%s",
+                     "HD needs a proof-of-origin token on this route");
+        return -1;
+    }
     if (have_sabr) {
         snprintf(url, url_cap, "%s", video_id);
         *is_hls = VT_SOURCE_SABR;

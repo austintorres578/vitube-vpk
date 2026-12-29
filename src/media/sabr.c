@@ -52,6 +52,8 @@ static void set_last_error(const char *fmt, ...) {
 
 const char *vt_sabr_last_error(void) { return g_last_error; }
 
+int vt_sabr_hd_available(void) { return 0; }
+
 static uint64_t now_us(void) { return sceKernelGetProcessTimeWide(); }
 
 /* --- protobuf, just enough to write requests and read replies ----------- */
@@ -765,8 +767,13 @@ static uint32_t request_position(VtSabrSession *s) {
     if (!v->init_done || !a->init_done) return 0;
     if (v->blocked) return seg_ms(v, v->cur);
     if (a->blocked) return seg_ms(a, a->cur);
+    /* The later of the two: both cursors are at or past the playhead, and
+     * audio segments are twice as long, so the audio cursor's segment start
+     * trails by up to 10 s. Sending the earlier one made the server think
+     * its read-ahead was already met and answer with nothing, until video
+     * ran dry (device log of 2026-12-29: video froze while audio played). */
     uint32_t pv = seg_ms(v, v->cur), pa = seg_ms(a, a->cur);
-    return pv < pa ? pv : pa;
+    return pv > pa ? pv : pa;
 }
 
 static void build_request(VtSabrSession *s, pb_t *req, uint32_t position) {

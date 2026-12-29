@@ -44,4 +44,12 @@ void vt_sabr_video_size(const VtSabrSession *session, int *width, int *height,
 
 const char *vt_sabr_last_error(void);
 
+/* Whether HD over SABR is worth starting. Not yet: without a proof-of-origin
+ * token the server serves only the first minute of a video (stream
+ * protection status 2, then 3 at about 60 s of media time, measured on the
+ * console and from a PC on 2026-12-29; a fresh player response does not
+ * reset it). Until the app can mint one, HD on the SABR route stays off and
+ * the 360p link plays instead. */
+int vt_sabr_hd_available(void);
+
 #endif

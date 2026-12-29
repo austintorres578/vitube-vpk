@@ -3,6 +3,7 @@
 
 #include <pthread.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include <psp2/ctrl.h>
@@ -260,6 +261,20 @@ void player_screen_run(const yt_video_t *video) {
                                              : resolve.stream.playability,
                     150);
         return;
+    }
+    /* Signed in, HD exists only over SABR, which serves just the first
+     * minute without a proof-of-origin token (vt_sabr_hd_available): the
+     * 360p link plays at once instead of a minute of HD and a drop. */
+    if (is_hd && !is_live && resolve.stream.format_count > 0) {
+        yt_sabr_t *sabr = malloc(sizeof *sabr);
+        int sabr_only = sabr && yt_sabr_get(video->video_id, sabr) == 0 &&
+                        !vt_sabr_hd_available();
+        free(sabr);
+        if (sabr_only) {
+            vt_log("play %s: HD is SABR-only and needs a PO token, playing "
+                   "the direct format", video->video_id);
+            is_hd = 0;
+        }
     }
     vt_log("play %s: route decision hd=%d bot_gated=%d portrait=%d "
            "direct_short_side=%d good_enough=%d -> %s", video->video_id, is_hd,
