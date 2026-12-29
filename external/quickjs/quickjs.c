@@ -1274,7 +1274,12 @@ static void js_iterator_wrap_mark(JSRuntime *rt, JSValueConst val,
 static void js_iterator_zip_finalizer(JSRuntime *rt, JSValue val);
 static void js_iterator_zip_mark(JSRuntime *rt, JSValueConst val,
                                  JS_MarkFunc *mark_func);
+#ifdef CONFIG_ATOMICS
 static void js_atomics_free_waiters(JSRuntime *rt);
+#else
+/* ViTube: defined only with CONFIG_ATOMICS but called unconditionally. */
+static void js_atomics_free_waiters(JSRuntime *rt) { (void)rt; }
+#endif
 static void js_array_from_async_finalizer(JSRuntime *rt, JSValue val);
 static void js_array_from_async_mark(JSRuntime *rt, JSValueConst val,
                                      JS_MarkFunc *mark_func);
