@@ -105,6 +105,12 @@ target_include_directories(${PROJECT_NAME} PRIVATE
   $ENV{VITASDK}/arm-vita-eabi/include/freetype2
 )
 
+# Written into the first line of log.txt, so a log names the source it came
+# from. The GitHub workflow passes the commit; a local build says "local".
+set(VITUBE_BUILD_ID "local" CACHE STRING "Build identifier shown in the log")
+target_compile_definitions(${PROJECT_NAME} PRIVATE
+  "VITUBE_BUILD_ID=\"${VITUBE_BUILD_ID}\"")
+
 target_compile_options(${PROJECT_NAME} PRIVATE
   -mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard
   -ffunction-sections -fdata-sections

@@ -63,7 +63,8 @@ jobs:
 
       - name: Build ViTube
         run: |
-          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+            -DVITUBE_BUILD_ID="${GITHUB_SHA::7}"
           cmake --build build --parallel "$(nproc)"
 
       - name: Upload VPK

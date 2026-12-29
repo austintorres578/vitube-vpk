@@ -95,6 +95,13 @@ void player_screen_run(const yt_video_t *video) {
     int ret = vt_ui_run_task(vt_str(S_LOADING_VIDEO), resolve_task, &resolve,
                              &cancel);
     if (cancel) return;
+    vt_log("play %s: ===== opening \"%.60s\" =====", video->video_id,
+           resolve.stream.title[0] ? resolve.stream.title : video->title);
+    vt_log("play %s: direct resolve ret=%d playability=%s formats=%d live=%d "
+           "reason=\"%s\"", video->video_id, ret,
+           resolve.stream.playability[0] ? resolve.stream.playability : "(none)",
+           resolve.stream.format_count, resolve.stream.is_live,
+           resolve.stream.reason);
     int is_hd = yt_hd_pref_get();
     /* A live stream is HLS or nothing — YouTube publishes no progressive
      * format for one — so the HD preference has no say here. Left to it,
@@ -230,12 +237,18 @@ void player_screen_run(const yt_video_t *video) {
                     150);
         return;
     }
+    vt_log("play %s: route decision hd=%d bot_gated=%d portrait=%d "
+           "direct_short_side=%d good_enough=%d -> %s", video->video_id, is_hd,
+           bot_gated, is_portrait, direct_short_side, direct_good_enough,
+           is_hd && !direct_good_enough ? "HLS first" : "direct");
     ret = -1;
     if (is_hd && !direct_good_enough) {
         ret = open_source_blocking(video->video_id, 1, &resolve.stream,
                                    quality, 100, 0, &cancel, &sources[cur],
                                    &player);
         if (cancel) return;
+        vt_log("play %s: HLS open ret=%d (%s)", video->video_id, ret,
+               ret == 0 ? "playing" : yt_last_error());
         if (ret < 0 && resolve.stream.format_count > 0)
             vt_ui_toast(vt_str(S_HD_UNAVAILABLE),
                         vt_str(S_STARTING_LOWER_QUALITY), 100);
@@ -260,7 +273,13 @@ void player_screen_run(const yt_video_t *video) {
                                    quality, 100, 0, &cancel, &sources[cur],
                                    &player);
         if (cancel) return;
+        vt_log("play %s: direct open itag=%d %dx%d ret=%d", video->video_id,
+               resolve.stream.formats[quality].itag,
+               resolve.stream.formats[quality].width,
+               resolve.stream.formats[quality].height, ret);
     }
+    vt_log("play %s: result %s (source=%s)", video->video_id,
+           ret == 0 && player ? "PLAYING" : "FAILED", is_hd ? "HLS" : "direct");
     if (ret < 0 || !player) {
         /* Previously a failed open fell straight into the playback loop
          * with a NULL player: a black screen that only Circle could leave. */

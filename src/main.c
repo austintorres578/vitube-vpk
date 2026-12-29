@@ -4,6 +4,7 @@
 #include <psp2/io/fcntl.h>
 #include <psp2/io/stat.h>
 #include <psp2/kernel/processmgr.h>
+#include <psp2/rtc.h>
 
 #include "app.h"
 #include "log.h"
@@ -15,8 +16,15 @@
 #include "ui/thumbs.h"
 #include "ui/touch.h"
 #include "ui/ui.h"
+#include "yt/hd_helper.h"
 #include "yt/oauth.h"
 #include "yt/region.h"
+
+/* Set by CMake (-DVITUBE_BUILD_ID=...); the GitHub workflow passes the commit
+ * it built, so a log names the exact source it came from. */
+#ifndef VITUBE_BUILD_ID
+#define VITUBE_BUILD_ID "local"
+#endif
 
 /* Generous newlib heap: FFmpeg demux state, JSON trees and JPEG decode all
  * live here. ATTRIBUTE2=12 (memory expansion) makes room for it. */
@@ -46,7 +54,14 @@ int main(void) {
     if (vt_segment_pad[0] == 0) return 0; /* keeps the padding linked */
     sceIoMkdir(VITUBE_DATA_DIR, 0777);
     vt_log_init();
-    vt_log("ViTube " VITUBE_VERSION " start");
+    {
+        SceDateTime now;
+        sceRtcGetCurrentClockLocalTime(&now);
+        vt_log("ViTube " VITUBE_VERSION " start (build " VITUBE_BUILD_ID
+               ", compiled " __DATE__ " " __TIME__ ")");
+        vt_log("date %04d-%02d-%02d (console local time)", now.year,
+               now.month, now.day);
+    }
 
     if (vt_ui_init() < 0) {
         sceKernelExitProcess(0);
@@ -64,6 +79,13 @@ int main(void) {
     int network_ready = http_init() == 0;
     if (network_ready) {
         yt_oauth_load();
+        /* One summary of everything that changes how YouTube answers, so a
+         * log from someone else's console starts with the setup it ran in. */
+        vt_log("context: signed_in=%d hd_pref=%d ui_lang=%s hl=%s gl=%s "
+               "net_connected=%d wifi_signal=%d%%",
+               yt_oauth_logged_in(), yt_hd_pref_get(),
+               vt_lang_effective_label(), yt_region_hl(), yt_region_gl(),
+               http_connected(), http_wifi_signal_percent());
         vt_thumbs_init();
         vt_decoder_init();
         if (!http_connected())

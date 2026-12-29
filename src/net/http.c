@@ -104,6 +104,17 @@ int http_get(const char *url, const char *const *extra_headers,
                    status);
 }
 
+const char *http_error_string(int error) {
+    const char *s = vita_https_error_string(error);
+    return s ? s : "unknown";
+}
+
+int http_wifi_signal_percent(void) {
+    int percent = -1;
+    if (vita_https_wifi_signal_percent(&percent) < 0) return -1;
+    return percent;
+}
+
 char *http_escape(const char *text) {
     char *escaped = vita_https_escape(text, 0);
     if (!escaped) return NULL;

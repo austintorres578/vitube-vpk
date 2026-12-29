@@ -8,6 +8,7 @@
 
 #include <psp2/io/fcntl.h>
 #include <psp2/io/stat.h>
+#include <psp2/kernel/processmgr.h>
 #include <psp2/rtc.h>
 
 #include "app.h"
@@ -65,8 +66,12 @@ void vt_log(const char *fmt, ...) {
     char line[384];
     SceDateTime now;
     sceRtcGetCurrentClockLocalTime(&now);
-    int n = snprintf(line, sizeof line, "%02d:%02d:%02d ", now.hour,
-                     now.minute, now.second);
+    /* Milliseconds included: a player request, its retry and the HLS
+     * fallback all land within the same second, and their order and spacing
+     * is exactly what the bot-check diagnosis needs to see. */
+    int n = snprintf(line, sizeof line, "%02d:%02d:%02d.%03u ", now.hour,
+                     now.minute, now.second,
+                     (unsigned)(now.microsecond / 1000));
     va_list ap;
     va_start(ap, fmt);
     int m = vsnprintf(line + n, sizeof line - (size_t)n - 1, fmt, ap);
@@ -90,6 +95,56 @@ void vt_log(const char *fmt, ...) {
      * incident chain. */
     if (g_fd >= 0) sceIoWrite(g_fd, line, n);
     vt_io_unlock();
+}
+
+void vt_log_text(const char *label, const char *text, size_t len,
+                 size_t max) {
+    if (!text) {
+        vt_log("%s: (none)", label);
+        return;
+    }
+    size_t shown = len > max ? max : len;
+    if (shown < len)
+        vt_log("%s (%u bytes, first %u shown):", label, (unsigned)len,
+               (unsigned)shown);
+    else
+        vt_log("%s (%u bytes):", label, (unsigned)len);
+    /* vt_log above has opened the file if this is the run's first line. */
+    vt_io_lock();
+    if (g_fd >= 0) {
+        if (shown) sceIoWrite(g_fd, text, shown);
+        static const char tail_cut[] = "\n... [cut]\n";
+        if (shown < len)
+            sceIoWrite(g_fd, tail_cut, sizeof tail_cut - 1);
+        else
+            sceIoWrite(g_fd, "\n", 1);
+    }
+    vt_io_unlock();
+}
+
+int vt_log_save(const char *name, const char *data, size_t len) {
+    if (!name || !data) return -1;
+    char path[128];
+    snprintf(path, sizeof path, "%s/%s", VITUBE_DATA_DIR, name);
+    vt_io_lock();
+    sceIoMkdir(VITUBE_DATA_DIR, 0777);
+    SceUID fd = sceIoOpen(path, SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC,
+                          0777);
+    int wrote = -1;
+    if (fd >= 0) {
+        wrote = sceIoWrite(fd, data, len);
+        sceIoClose(fd);
+    }
+    vt_io_unlock();
+    if (wrote == (int)len)
+        vt_log("saved %u bytes to %s", (unsigned)len, path);
+    else
+        vt_log("could not save %s (fd=%#x wrote=%d)", path, fd, wrote);
+    return wrote == (int)len ? 0 : -1;
+}
+
+unsigned long long vt_log_ms(void) {
+    return (unsigned long long)sceKernelGetProcessTimeWide() / 1000ULL;
 }
 
 /* Strong definition of the diagnostics sink that the decoder package

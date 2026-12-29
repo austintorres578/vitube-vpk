@@ -4,8 +4,25 @@
 #ifndef VITUBE_LOG_H
 #define VITUBE_LOG_H
 
+#include <stddef.h>
+
 void vt_log_init(void);            /* rotates in a fresh log for this run */
 void vt_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+
+/* Diagnostics helpers for the detailed request log.
+ *
+ * vt_log_text writes a header line ("<label> (N bytes):") followed by up to
+ * `max` bytes of `text` verbatim, unlike vt_log, whose lines are capped at a
+ * few hundred characters. Newlines inside the text are kept. A text longer
+ * than `max` is cut and says so.
+ *
+ * vt_log_save writes `data` to ux0:data/ViTube/<name>, replacing any earlier
+ * copy: used to keep the raw response of the last failed request whole.
+ *
+ * vt_log_ms is a monotonic millisecond clock for timing requests. */
+void vt_log_text(const char *label, const char *text, size_t len, size_t max);
+int vt_log_save(const char *name, const char *data, size_t len);
+unsigned long long vt_log_ms(void);
 
 /* Global serialization for ALL of this app's ux0: file accesses. vt_log
  * holds it internally; any other code doing sceIo* on ux0: (e.g. the HD

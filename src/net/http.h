@@ -27,6 +27,12 @@ int http_post(const char *url, const char *content_type, const void *body,
 int http_get(const char *url, const char *const *extra_headers,
              volatile int *cancel_flag, http_buf_t *out, long *status);
 
+/* Readable name for a transport error code returned by the calls above. */
+const char *http_error_string(int error);
+
+/* Wi-Fi signal strength in percent, or -1 when unknown. */
+int http_wifi_signal_percent(void);
+
 /* URL-escape helper (returns malloc'd string; caller frees with free()). */
 char *http_escape(const char *text);
 

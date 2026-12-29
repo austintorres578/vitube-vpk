@@ -126,14 +126,21 @@ int yt_oauth_logged_in(void) {
 static json_t *token_request(const char *form, volatile int *cancel) {
     http_buf_t buf = {0};
     long status = 0;
+    unsigned long long started = vt_log_ms();
     int ret = http_post(OAUTH_TOKEN_URL, "application/x-www-form-urlencoded",
                         form, strlen(form), NULL, cancel, &buf, &status);
+    unsigned long long took = vt_log_ms() - started;
     if (ret < 0 || !buf.data) {
+        vt_log("oauth token request: transport error %d (%s) after %llu ms",
+               ret, http_error_string(ret), took);
         http_buf_free(&buf);
         return NULL;
     }
+    vt_log("oauth token request: HTTP %ld, %u bytes, %llu ms", status,
+           (unsigned)buf.len, took);
     json_error_t err;
     json_t *root = json_loads(buf.data, 0, &err);
+    if (!root) vt_log("oauth token request: reply is not JSON (%s)", err.text);
     http_buf_free(&buf);
     return root;
 }
@@ -164,6 +171,16 @@ static int refresh_access_token(volatile int *cancel) {
         snprintf(g_access_token, sizeof g_access_token, "%s", access);
         g_access_expires = time(NULL) + (expires > 120 ? expires - 60 : 60);
         ok = 0;
+        /* The token itself stays out of the log; its shape is enough to
+         * tell a working sign-in from a broken one. */
+        vt_log("oauth refresh ok: expires_in=%d token_type=%s scope=%s",
+               expires,
+               json_string_value(json_object_get(root, "token_type"))
+                   ? json_string_value(json_object_get(root, "token_type"))
+                   : "(none)",
+               json_string_value(json_object_get(root, "scope"))
+                   ? json_string_value(json_object_get(root, "scope"))
+                   : "(none)");
     } else {
         const char *error = json_string_value(json_object_get(root, "error"));
         /* Google always sends error_description alongside error; logging only

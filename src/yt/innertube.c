@@ -87,7 +87,164 @@ static void harvest_visitor_data(const char *body) {
     g_visitor_data[len] = '\0';
     snprintf(g_visitor_header, sizeof g_visitor_header,
              "X-Goog-Visitor-Id: %s", g_visitor_data);
-    vt_log("api: visitor id acquired (%u chars)", (unsigned)len);
+    vt_log("api: visitor id acquired (%u chars, starts %.8s...)",
+           (unsigned)len, g_visitor_data);
+}
+
+/* --- request diagnostics --------------------------------------------------
+ *
+ * Everything below exists so a log pulled off the console says exactly what
+ * was asked of YouTube and what it answered, without a rebuild. Secrets stay
+ * out of it: the OAuth bearer token is never written, and the visitor id only
+ * by its first characters (enough to see that it changed). */
+
+static unsigned g_req_seq;
+
+/* json_string_value() is NULL for a missing field; newlib's printf copes,
+ * but the log should say so in words. */
+#define LOGSTR(s) ((s) ? (s) : "(none)")
+
+static const char *client_label(it_client_t client) {
+    switch (client) {
+    case IT_CLIENT_TV: return "TVHTML5";
+    case IT_CLIENT_VISIONOS: return "VISIONOS";
+    default: return "ANDROID";
+    }
+}
+
+static void log_request_header(unsigned req, const char *header) {
+    static const char AUTH[] = "Authorization:";
+    static const char VISITOR[] = "X-Goog-Visitor-Id:";
+    if (strncmp(header, AUTH, sizeof AUTH - 1) == 0) {
+        vt_log("req#%u   %s <bearer token hidden, %u chars>", req, AUTH,
+               (unsigned)strlen(header));
+    } else if (strncmp(header, VISITOR, sizeof VISITOR - 1) == 0) {
+        const char *value = header + sizeof VISITOR - 1;
+        while (*value == ' ') value++;
+        vt_log("req#%u   %s %.8s... (%u chars)", req, VISITOR, value,
+               (unsigned)strlen(value));
+    } else {
+        vt_log("req#%u   %s", req, header);
+    }
+}
+
+/* Appends "name=count" pieces describing one formats array: how many entries,
+ * how many carry a plain url (playable here), how many only a cipher (need
+ * YouTube's JavaScript, which this app cannot run). */
+static void describe_formats(json_t *formats, char *out, size_t cap) {
+    int total = 0, plain = 0, ciphered = 0;
+    char itags[160] = "";
+    size_t used = 0;
+    size_t i;
+    json_t *f;
+    json_array_foreach(formats, i, f) {
+        total++;
+        if (json_object_get(f, "url")) plain++;
+        else if (json_object_get(f, "signatureCipher") ||
+                 json_object_get(f, "cipher")) ciphered++;
+        int itag = (int)json_integer_value(json_object_get(f, "itag"));
+        if (used + 8 < sizeof itags) {
+            int w = snprintf(itags + used, sizeof itags - used, "%s%d",
+                             used ? "," : "", itag);
+            if (w > 0) used += (size_t)w;
+        }
+    }
+    snprintf(out, cap, "%d (url=%d cipher=%d) itags=[%s]", total, plain,
+             ciphered, itags);
+}
+
+/* Breaks a /player answer down: YouTube's verdict in full, and what kinds of
+ * stream it handed out. A response that gave this app nothing it can play
+ * is also saved whole, one file per client, so the parts not logged here
+ * can still be looked at. */
+static void log_player_response(unsigned req, it_client_t client,
+                                const char *data, size_t len) {
+    json_error_t err;
+    json_t *root = data ? json_loadb(data, len, 0, &err) : NULL;
+    if (!root) {
+        vt_log("req#%u player: response is not JSON (%s)", req,
+               data ? err.text : "no body");
+        if (data) vt_log_text("player raw", data, len, 2048);
+        return;
+    }
+
+    char keys[384] = "";
+    size_t used = 0;
+    const char *key;
+    json_t *value;
+    json_object_foreach(root, key, value) {
+        int w = snprintf(keys + used, sizeof keys - used, "%s%s",
+                         used ? "," : "", key);
+        if (w < 0 || (size_t)w >= sizeof keys - used) break;
+        used += (size_t)w;
+    }
+    vt_log("req#%u player: top-level keys [%s]", req, keys);
+
+    json_t *ps = json_object_get(root, "playabilityStatus");
+    const char *status = json_string_value(json_object_get(ps, "status"));
+    char *ps_text = ps ? json_dumps(ps, JSON_COMPACT) : NULL;
+    char label[64];
+    snprintf(label, sizeof label, "req#%u playabilityStatus", req);
+    vt_log_text(label, ps_text, ps_text ? strlen(ps_text) : 0, 8192);
+    free(ps_text);
+
+    json_t *vd = json_object_get(root, "videoDetails");
+    if (vd) {
+        vt_log("req#%u videoDetails: id=%s len=%ss live=%d liveContent=%d "
+               "private=%d title=\"%.80s\"",
+               req, LOGSTR(json_string_value(json_object_get(vd, "videoId"))),
+               LOGSTR(json_string_value(json_object_get(vd, "lengthSeconds"))),
+               json_is_true(json_object_get(vd, "isLive")),
+               json_is_true(json_object_get(vd, "isLiveContent")),
+               json_is_true(json_object_get(vd, "isPrivate")),
+               LOGSTR(json_string_value(json_object_get(vd, "title"))));
+    } else {
+        vt_log("req#%u videoDetails: (none)", req);
+    }
+
+    json_t *sd = json_object_get(root, "streamingData");
+    int playable = 0;
+    if (sd) {
+        char progressive[224], adaptive[224];
+        describe_formats(json_object_get(sd, "formats"), progressive,
+                         sizeof progressive);
+        describe_formats(json_object_get(sd, "adaptiveFormats"), adaptive,
+                         sizeof adaptive);
+        const char *hls =
+            json_string_value(json_object_get(sd, "hlsManifestUrl"));
+        vt_log("req#%u streamingData: expires=%ss hls=%d dash=%d sabr=%d",
+               req,
+               LOGSTR(json_string_value(
+                   json_object_get(sd, "expiresInSeconds"))),
+               hls != NULL, json_object_get(sd, "dashManifestUrl") != NULL,
+               json_object_get(sd, "serverAbrStreamingUrl") != NULL);
+        vt_log("req#%u   formats: %s", req, progressive);
+        vt_log("req#%u   adaptiveFormats: %s", req, adaptive);
+        playable = hls != NULL;
+        size_t i;
+        json_t *f;
+        json_array_foreach(json_object_get(sd, "formats"), i, f)
+            if (json_object_get(f, "url")) playable = 1;
+    } else {
+        vt_log("req#%u streamingData: (none)", req);
+    }
+
+    json_t *rc = json_object_get(root, "responseContext");
+    const char *vdata = json_string_value(json_object_get(rc, "visitorData"));
+    vt_log("req#%u responseContext: visitorData=%s%.8s%s (%u chars)", req,
+           vdata ? "" : "(none)", vdata ? vdata : "", vdata ? "..." : "",
+           vdata ? (unsigned)strlen(vdata) : 0u);
+
+    vt_log("req#%u player verdict: client=%s status=%s playable_here=%d", req,
+           client_label(client), status ? status : "(none)", playable);
+    if (!playable) {
+        char name[64];
+        snprintf(name, sizeof name, "last_player_fail_%s.json",
+                 client == IT_CLIENT_VISIONOS ? "visionos"
+                 : client == IT_CLIENT_TV ? "tv" : "android");
+        vt_log_save(name, data, len);
+    }
+    json_decref(root);
 }
 
 const char *yt_last_error(void) {
@@ -202,30 +359,44 @@ static int it_call(const char *endpoint, const char *fields,
     if (auth) headers[n++] = auth;
     headers[n] = NULL;
 
+    /* The request as sent, minus secrets (see log_request_header). */
+    unsigned req = __sync_add_and_fetch(&g_req_seq, 1);
+    vt_log("req#%u >>> %s %s (signed_in=%d auth_sent=%d visitor=%d)", req,
+           client_label(client), endpoint, yt_oauth_logged_in(), auth != NULL,
+           g_visitor_header[0] != 0);
+    vt_log("req#%u   POST %s", req, url);
+    if (client == IT_CLIENT_ANDROID)
+        vt_log("req#%u   User-Agent: %s (client default)", req, IT_UA);
+    for (int h = 0; h < n; h++) log_request_header(req, headers[h]);
+    char label[48];
+    snprintf(label, sizeof label, "req#%u   body", req);
+    vt_log_text(label, payload, strlen(payload), 4096);
+
+    unsigned long long started = vt_log_ms();
     long status = 0;
     int ret = http_post(url, "application/json", payload, strlen(payload),
                         headers, cancel, out, &status);
+    unsigned long long took = vt_log_ms() - started;
     free(payload);
     if (ret < 0) {
-        vt_log("api %s: transport error %d", endpoint, ret);
+        vt_log("req#%u <<< transport error %d (%s) after %llu ms%s", req, ret,
+               http_error_string(ret), took,
+               cancel && *cancel ? " [cancelled]" : "");
         snprintf(g_last_error, sizeof g_last_error, vt_str(S_ERR_TRANSPORT),
                  ret);
         return ret;
     }
+    vt_log("req#%u <<< HTTP %ld, %u bytes, %llu ms", req, status, out_len(out),
+           took);
     if (status != 200) {
-        char head[241] = {0};
-        if (out && out->data) {
-            snprintf(head, sizeof head, "%s", out->data);
-            for (char *c = head; *c; c++)
-                if (*c == '\n' || *c == '\r') *c = ' ';
-        }
-        vt_log("api %s: HTTP %ld %s", endpoint, status, head);
+        snprintf(label, sizeof label, "req#%u   error body", req);
+        vt_log_text(label, out ? out->data : NULL, out_len(out), 8192);
         snprintf(g_last_error, sizeof g_last_error, vt_str(S_ERR_HTTP), status);
         return -1;
     }
-    vt_log("api %s: HTTP 200, %u bytes", endpoint,
-           out ? (unsigned)out->len : 0u);
     if (out) harvest_visitor_data(out->data);
+    if (out && strcmp(endpoint, "player") == 0)
+        log_player_response(req, client, out->data, out->len);
     g_last_error[0] = '\0';
     return 0;
 }
