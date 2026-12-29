@@ -50698,7 +50698,12 @@ static int getTimezoneOffset(int64_t time)
         }
     }
     ti = time;
-#if defined(_WIN32)
+#if defined(__vita__)
+    /* newlib's struct tm has no tm_gmtoff; the player script ViTube runs
+     * does not depend on the local zone, so the Date object runs in UTC. */
+    (void)ti;
+    res = 0;
+#elif defined(_WIN32)
     {
         struct tm *tm;
         time_t gm_ti, loc_ti;

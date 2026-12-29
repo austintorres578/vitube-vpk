@@ -18,3 +18,6 @@ Changes for the Vita, all in quickjs.c:
 3. `CONFIG_ATOMICS` is off on `__vita__`: `Atomics.wait` needs pthread
    condition variables with `CLOCK_MONOTONIC` timeouts, and the player does
    not use Atomics.
+
+4. `getTimezoneOffset` returns 0 on `__vita__`: newlib's `struct tm` has no
+   `tm_gmtoff`. Dates run in UTC, which nothing in the player relies on.
