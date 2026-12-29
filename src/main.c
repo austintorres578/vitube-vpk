@@ -57,11 +57,50 @@ unsigned int sceUserMainThreadStackSize = 2 * 1024 * 1024;
 /* Startup preload of the TV player script (yt_prepare_playback): the first
  * video used to wait 25 s for it to load (measured 2026-12-29). It starts a
  * few seconds in, so the home feed gets the network and the CPU first. */
+/* Written before the preload and removed after it: still there at the next
+ * start means the preload took the app down, so that start skips it (and
+ * removes the mark, so the one after tries again). */
+#define PREPARE_MARK VITUBE_DATA_DIR "/prepare.running"
+
 static void *prepare_thread(void *arg) {
     (void)arg;
     sceKernelDelayThread(4 * 1000 * 1000);
+    vt_log("prepare: started");
+    vt_io_lock();
+    SceUID fd = sceIoOpen(PREPARE_MARK, SCE_O_WRONLY | SCE_O_CREAT |
+                          SCE_O_TRUNC, 0666);
+    if (fd >= 0) sceIoClose(fd);
+    vt_io_unlock();
     yt_prepare_playback();
+    vt_io_lock();
+    sceIoRemove(PREPARE_MARK);
+    vt_io_unlock();
     return NULL;
+}
+
+/* Joinable and with an explicit stack, like every other thread here that
+ * sets attributes. Build 12 died at startup (2026-12-29) right where this
+ * thread, then created detached from an attribute object with no stack
+ * size, would make its first TLS request: most likely too small a stack.
+ * Never joined: it ends on its own or with the process. */
+static pthread_t g_prepare_thread;
+
+static void start_prepare(void) {
+    SceIoStat st;
+    vt_io_lock();
+    int unfinished = sceIoGetstat(PREPARE_MARK, &st) >= 0;
+    if (unfinished) sceIoRemove(PREPARE_MARK);
+    vt_io_unlock();
+    if (unfinished) {
+        vt_log("prepare: the last preload did not finish, skipped this time");
+        return;
+    }
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, 512 * 1024);
+    if (pthread_create(&g_prepare_thread, &attr, prepare_thread, NULL) != 0)
+        vt_log("prepare: cannot start the preload thread");
+    pthread_attr_destroy(&attr);
 }
 
 int main(void) {
@@ -102,15 +141,7 @@ int main(void) {
                http_connected(), http_wifi_signal_percent());
         vt_thumbs_init();
         vt_decoder_init();
-        if (yt_oauth_logged_in()) {
-            pthread_attr_t attr;
-            pthread_attr_init(&attr);
-            pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-            pthread_t thread;
-            if (pthread_create(&thread, &attr, prepare_thread, NULL) != 0)
-                vt_log("prepare: cannot start the preload thread");
-            pthread_attr_destroy(&attr);
-        }
+        if (yt_oauth_logged_in()) start_prepare();
         if (!http_connected())
             vt_ui_toast(vt_str(S_NO_NETWORK), vt_str(S_CONNECT_WIFI), 180);
         list_screen_run();
