@@ -61,6 +61,16 @@ int yt_hls_manifest(const char *video_id, volatile int *cancel,
  * playback. */
 void yt_player_probe(const char *video_id, volatile int *cancel);
 
+/* The SABR description of video_id, if the last yt_resolve_stream for it
+ * came back with one (signed in, TV client). 0 and *out filled, <0 none. */
+int yt_sabr_get(const char *video_id, yt_sabr_t *out);
+
+/* Gets the TV player script ready ahead of the first video: reads the TV
+ * page, downloads the script if it changed and loads it into the n solver,
+ * which takes half a minute on the console. Signed in only; blocking, meant
+ * for a background thread at startup. */
+void yt_prepare_playback(void);
+
 /* Human-readable cause of the last failed/empty API call ("" if none). */
 const char *yt_last_error(void);
 

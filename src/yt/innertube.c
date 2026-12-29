@@ -1,6 +1,7 @@
 /* ViTube — InnerTube API (YouTube Android client). */
 #include "yt/innertube.h"
 
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -834,6 +835,195 @@ static void url_n_value(const char *url, char *out, size_t cap) {
     }
 }
 
+/* --- SABR -----------------------------------------------------------------
+ * The TV client's HD formats come without URLs: they are served only over
+ * SABR, YouTube's streaming protocol (media/sabr.c). What a session needs
+ * is read from the same player response the 360p link came in. */
+
+static pthread_mutex_t g_sabr_lock = PTHREAD_MUTEX_INITIALIZER;
+static yt_sabr_t *g_sabr;   /* the latest video's, NULL if it had none */
+
+static int b64_value(int c) {
+    if (c >= 'A' && c <= 'Z') return c - 'A';
+    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+    if (c >= '0' && c <= '9') return c - '0' + 52;
+    if (c == '+' || c == '-') return 62;
+    if (c == '/' || c == '_') return 63;
+    return -1;
+}
+
+/* Standard or URL-safe base64, padding optional. Returns the length, <0 if
+ * it does not fit or is not base64. */
+static int b64_decode(const char *in, unsigned char *out, int cap) {
+    int n = 0, bits = 0;
+    unsigned acc = 0;
+    for (; *in && *in != '='; in++) {
+        int v = b64_value((unsigned char)*in);
+        if (v < 0) return -1;
+        acc = (acc << 6) | (unsigned)v;
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            if (n >= cap) return -1;
+            out[n++] = (unsigned char)(acc >> bits);
+        }
+    }
+    return n;
+}
+
+static unsigned long long json_ull(json_t *obj, const char *key) {
+    json_t *v = json_object_get(obj, key);
+    if (json_is_string(v)) return strtoull(json_string_value(v), NULL, 10);
+    if (json_is_integer(v)) return (unsigned long long)json_integer_value(v);
+    return 0;
+}
+
+static void sabr_format(json_t *f, yt_sabr_format_t *out) {
+    memset(out, 0, sizeof *out);
+    out->itag = (int)json_integer_value(json_object_get(f, "itag"));
+    out->width = (int)json_integer_value(json_object_get(f, "width"));
+    out->height = (int)json_integer_value(json_object_get(f, "height"));
+    out->fps = (int)json_integer_value(json_object_get(f, "fps"));
+    out->last_modified = json_ull(f, "lastModified");
+    out->content_length = (long long)json_ull(f, "contentLength");
+    const char *x = json_string_value(json_object_get(f, "xtags"));
+    if (x) snprintf(out->xtags, sizeof out->xtags, "%s", x);
+}
+
+/* Video candidates rank 30 fps and below over higher rates (twice the bits
+ * for little gain on this screen, see vt_hls_pick), then by height. */
+static int sabr_video_rank(const yt_sabr_format_t *f) {
+    return (f->fps <= 30 ? 10000 : 0) + f->height;
+}
+
+/* A heap copy of the SABR description in a player response, or NULL when it
+ * has none the console can play. */
+static yt_sabr_t *sabr_from_player(const char *text, size_t len,
+                                   const char *video_id) {
+    json_error_t err;
+    json_t *root = json_loadb(text, len, 0, &err);
+    if (!root) return NULL;
+    yt_sabr_t *s = NULL;
+    json_t *sd = json_object_get(root, "streamingData");
+    const char *url = json_string_value(
+        json_object_get(sd, "serverAbrStreamingUrl"));
+    json_t *mcc = json_object_get(json_object_get(root, "playerConfig"),
+                                  "mediaCommonConfig");
+    const char *cfg = json_string_value(json_object_get(
+        json_object_get(mcc, "mediaUstreamerRequestConfig"),
+        "videoPlaybackUstreamerConfig"));
+    json_t *formats = json_object_get(sd, "adaptiveFormats");
+    if (!url || !cfg || !json_is_array(formats) ||
+        strlen(url) >= YT_URL_MAX) {
+        vt_log("sabr %s: not offered (url=%d config=%d formats=%d)", video_id,
+               url != NULL, cfg != NULL, json_is_array(formats));
+        goto done;
+    }
+    s = calloc(1, sizeof *s);
+    if (!s) goto done;
+    snprintf(s->video_id, sizeof s->video_id, "%s", video_id);
+    snprintf(s->url, sizeof s->url, "%s", url);
+    s->config_len = b64_decode(cfg, s->config, sizeof s->config);
+    s->client_name = 7;
+    snprintf(s->client_version, sizeof s->client_version, "%s",
+             g_tv_current_version);
+    int have_audio = 0, audio_rank = -1;
+    size_t i;
+    json_t *f;
+    json_array_foreach(formats, i, f) {
+        const char *mime = json_string_value(json_object_get(f, "mimeType"));
+        if (!mime) continue;
+        if (!s->duration_ms)
+            s->duration_ms = (int)json_ull(f, "approxDurationMs");
+        if (strncmp(mime, "video/mp4", 9) == 0 && strstr(mime, "avc1")) {
+            yt_sabr_format_t v;
+            sabr_format(f, &v);
+            if (v.height <= 0 || v.height > 720) continue;
+            /* Insert by rank, one per height. */
+            int dup = 0;
+            for (int k = 0; k < s->video_count; k++)
+                if (s->video[k].height == v.height &&
+                    sabr_video_rank(&s->video[k]) >= sabr_video_rank(&v))
+                    dup = 1;
+            if (dup) continue;
+            int at = s->video_count;
+            while (at > 0 &&
+                   sabr_video_rank(&s->video[at - 1]) < sabr_video_rank(&v))
+                at--;
+            if (at >= YT_SABR_VIDEO_MAX) continue;
+            int last = s->video_count < YT_SABR_VIDEO_MAX ? s->video_count
+                                                         : YT_SABR_VIDEO_MAX - 1;
+            for (int k = last; k > at; k--) s->video[k] = s->video[k - 1];
+            s->video[at] = v;
+            if (s->video_count < YT_SABR_VIDEO_MAX) s->video_count++;
+        } else if (strncmp(mime, "audio/mp4", 9) == 0 &&
+                   strstr(mime, "mp4a.40.2")) {
+            /* AAC-LC, 140 first; never the dynamic-range-compressed copy;
+             * the default track of a dubbed video over its other
+             * languages. */
+            if (json_is_true(json_object_get(f, "isDrc"))) continue;
+            json_t *track = json_object_get(f, "audioTrack");
+            int is_default = !track ||
+                json_is_true(json_object_get(track, "audioIsDefault"));
+            int itag = (int)json_integer_value(json_object_get(f, "itag"));
+            int rank = (is_default ? 2 : 0) + (itag == 140 ? 1 : 0);
+            if (rank > audio_rank) {
+                sabr_format(f, &s->audio);
+                audio_rank = rank;
+                have_audio = 1;
+            }
+        }
+    }
+    if (s->config_len <= 0 || s->video_count == 0 || !have_audio) {
+        vt_log("sabr %s: nothing playable (config %d B, %d video, audio=%d)",
+               video_id, s->config_len, s->video_count, have_audio);
+        free(s);
+        s = NULL;
+        goto done;
+    }
+    vt_log("sabr %s: offered, video itag %d %dx%d@%d (+%d lower), audio itag "
+           "%d, config %d B", video_id, s->video[0].itag, s->video[0].width,
+           s->video[0].height, s->video[0].fps, s->video_count - 1,
+           s->audio.itag, s->config_len);
+done:
+    json_decref(root);
+    return s;
+}
+
+static void sabr_store(yt_sabr_t *s) {
+    pthread_mutex_lock(&g_sabr_lock);
+    free(g_sabr);
+    g_sabr = s;
+    pthread_mutex_unlock(&g_sabr_lock);
+}
+
+int yt_sabr_get(const char *video_id, yt_sabr_t *out) {
+    int ret = -1;
+    pthread_mutex_lock(&g_sabr_lock);
+    if (g_sabr && video_id && strcmp(g_sabr->video_id, video_id) == 0) {
+        *out = *g_sabr;
+        ret = 0;
+    }
+    pthread_mutex_unlock(&g_sabr_lock);
+    return ret;
+}
+
+void yt_prepare_playback(void) {
+    if (!yt_oauth_logged_in()) return;
+    yt_tvplayer_t tv;
+    memset(&tv, 0, sizeof tv);
+    unsigned long long t0 = vt_log_ms();
+    if (yt_tvplayer_get(&tv, NULL) < 0 || !tv.have_js) {
+        vt_log("prepare: no TV player script, the first video loads it");
+        return;
+    }
+    snprintf(g_tv_current_version, sizeof g_tv_current_version, "%s",
+             tv.client_version);
+    int r = yt_jsn_prepare(tv.js_path, tv.player_id);
+    vt_log("prepare: player %s %s in %llu ms", tv.player_id,
+           r == 0 ? "ready" : "FAILED", vt_log_ms() - t0);
+}
+
 /* Signed in: the TV client at the current TV app version, with the current
  * player's signatureTimestamp. Measured 2026-12-29 on the console's network,
  * where ANDROID, IOS and VISIONOS all got "Sign in to confirm you're not a
@@ -864,16 +1054,23 @@ static int resolve_tv_signed_in(const char *video_id, volatile int *cancel,
     int ret = it_call("player", NULL, body, 1, IT_CLIENT_TV_CURRENT, cancel,
                       &buf);
     if (ret == 0) ret = yt_parse_player(buf.data, buf.len, out);
+    yt_sabr_t *sabr = NULL;
+    if (ret == 0 && !out->is_live && out->format_count > 0)
+        sabr = sabr_from_player(buf.data, buf.len, video_id);
     http_buf_free(&buf);
-    if (ret < 0 || (cancel && *cancel)) return -1;
-    if (out->is_live || out->format_count == 0) return 0;
+    sabr_store(NULL);
+    if (ret < 0 || (cancel && *cancel) || out->is_live ||
+        out->format_count == 0) {
+        free(sabr);
+        return ret < 0 || (cancel && *cancel) ? -1 : 0;
+    }
 
     /* The links with a challenge, and each one's n before solving: the
      * solver leaves a link it could not solve exactly as it was, so an
      * unchanged n means unsolved. */
-    char *urls[YT_FORMATS_MAX];
-    int slot[YT_FORMATS_MAX];
-    char before[YT_FORMATS_MAX][96];
+    char *urls[YT_FORMATS_MAX + 1];
+    int slot[YT_FORMATS_MAX + 1];
+    char before[YT_FORMATS_MAX + 1][96];
     int with_n = 0;
     for (int i = 0; i < out->format_count; i++) {
         if (!url_carries_n(out->formats[i].url)) continue;
@@ -881,7 +1078,17 @@ static int resolve_tv_signed_in(const char *video_id, volatile int *cancel,
         slot[with_n] = i;
         urls[with_n++] = out->formats[i].url;
     }
-    if (with_n == 0) return 0;
+    int sabr_at = -1;
+    if (sabr && url_carries_n(sabr->url)) {
+        url_n_value(sabr->url, before[with_n], sizeof before[0]);
+        sabr_at = with_n;
+        slot[with_n] = -1;
+        urls[with_n++] = sabr->url;
+    }
+    if (with_n == 0) {
+        sabr_store(sabr);
+        return 0;
+    }
     int solved = -1;
     if (tv.have_js)
         solved = yt_jsn_solve(tv.js_path, tv.player_id, urls, with_n,
@@ -891,7 +1098,14 @@ static int resolve_tv_signed_in(const char *video_id, volatile int *cancel,
     for (int j = 0; j < with_n; j++) {
         char now[96];
         url_n_value(urls[j], now, sizeof now);
-        if (strcmp(now, before[j]) == 0) usable[slot[j]] = 0;
+        if (strcmp(now, before[j]) != 0) continue;
+        if (j == sabr_at) {
+            vt_log("sabr %s: n left unsolved, no HD", video_id);
+            free(sabr);
+            sabr = NULL;
+        } else {
+            usable[slot[j]] = 0;
+        }
     }
     int keep = 0;
     for (int i = 0; i < out->format_count; i++) {
@@ -904,11 +1118,13 @@ static int resolve_tv_signed_in(const char *video_id, volatile int *cancel,
            out->format_count);
     out->format_count = keep;
     out->selected = 0;
+    sabr_store(sabr);
     return 0;
 }
 
 int yt_resolve_stream(const char *video_id, volatile int *cancel,
                       yt_stream_t *out) {
+    sabr_store(NULL);  /* only ever the description of THIS resolve */
     if (yt_oauth_logged_in()) {
         int tv = resolve_tv_signed_in(video_id, cancel, out);
         if (cancel && *cancel) return -1;

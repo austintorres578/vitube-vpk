@@ -21,6 +21,11 @@
 int yt_jsn_solve(const char *player_path, const char *player_id, char **urls,
                  int count, size_t url_cap, volatile int *cancel);
 
+/* Loads the player into the engine without solving anything, so the first
+ * yt_jsn_solve for it is quick. A solve that arrives meanwhile waits for the
+ * load and then uses it. 0 when the player is ready. Blocking. */
+int yt_jsn_prepare(const char *player_path, const char *player_id);
+
 /* Frees the JavaScript engine and the player loaded in it, if any. */
 void yt_jsn_release(void);
 

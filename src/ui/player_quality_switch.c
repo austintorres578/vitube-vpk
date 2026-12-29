@@ -20,6 +20,19 @@ int player_source_init(PlayerSource *source, const char *url, int is_hls,
                        int max_fps, volatile int *cancel) {
     if (!source || !url) return -1;
     memset(source, 0, sizeof *source);
+    if (is_hls == VT_SOURCE_SABR) {
+        yt_sabr_t *info = malloc(sizeof *info);
+        if (!info || yt_sabr_get(url, info) < 0) {
+            vt_log("sabr %s: no description to open", url);
+            free(info);
+            return -1;
+        }
+        source->sabr = vt_sabr_open(info, 0, cancel);
+        free(info);
+        if (!source->sabr) return -1;
+        source->is_sabr = 1;
+        return 0;
+    }
     if (!is_hls)
         return vt_remote_stream_factory_init(&source->remote, url, cancel);
 
@@ -58,7 +71,11 @@ int player_source_init(PlayerSource *source, const char *url, int is_hls,
 
 void player_source_term(PlayerSource *source) {
     if (!source) return;
-    if (source->is_hls) {
+    if (source->is_sabr) {
+        vt_sabr_close(source->sabr);
+        source->sabr = NULL;
+        source->is_sabr = 0;
+    } else if (source->is_hls) {
         vt_hls_stream_factory_term(&source->hls_video);
         if (!source->hls_muxed) vt_hls_stream_factory_term(&source->hls_audio);
     } else {
@@ -71,7 +88,18 @@ void player_source_term(PlayerSource *source) {
 void player_source_apply(const PlayerSource *source,
                          VtDecoderPlayerConfig *config) {
     if (!source || !config) return;
-    if (source->is_hls) {
+    if (source->is_sabr) {
+        /* Two ordinary MP4 files to the decoder, one per cursor. */
+        config->stream = vt_sabr_factory(source->sabr, 0);
+        config->stream_audio = vt_sabr_factory(source->sabr, 1);
+        int w, h, fps;
+        vt_sabr_video_size(source->sabr, &w, &h, &fps);
+        if (w > 0 && h > 0) {
+            config->expected_width = (uint32_t)w;
+            config->expected_height = (uint32_t)h;
+            config->expected_fps = fps;
+        }
+    } else if (source->is_hls) {
         config->stream = source->hls_video.factory;
         /* Muxed: leaving stream_audio zeroed is what makes the decoder open
          * this same factory a second time for its audio cursor — and that
@@ -103,7 +131,9 @@ void player_source_apply(const PlayerSource *source,
 
 void player_source_repoint_cancel(PlayerSource *source, volatile int *cancel) {
     if (!source) return;
-    if (source->is_hls) {
+    if (source->is_sabr) {
+        vt_sabr_set_cancel(source->sabr, cancel);
+    } else if (source->is_hls) {
         source->hls_video.cancel_flag = cancel;
         if (!source->hls_muxed) source->hls_audio.cancel_flag = cancel;
     } else {
@@ -124,6 +154,17 @@ static int resolve_hd(const char *video_id, volatile int *cancel, char *url,
                       size_t reason_cap) {
     *is_hls = 0;
     if (reason_cap) reason[0] = '\0';
+    /* Signed in, the TV response that gave the 360p link also described
+     * the video's HD formats over SABR: no second request needed, and none
+     * to the VISIONOS client, which gates this console as a bot. */
+    yt_sabr_t *sabr = malloc(sizeof *sabr);
+    int have_sabr = sabr && yt_sabr_get(video_id, sabr) == 0;
+    free(sabr);
+    if (have_sabr) {
+        snprintf(url, url_cap, "%s", video_id);
+        *is_hls = VT_SOURCE_SABR;
+        return 0;
+    }
     if (yt_hls_manifest(video_id, cancel, url, url_cap) == 0) {
         *is_hls = 1;
         return 0;

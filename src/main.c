@@ -1,9 +1,12 @@
 /* ViTube — a native YouTube client for the PlayStation Vita.
  * GPL-3.0-only. Built on vita-https and vita-hw-decoder by spyro-98, and
  * on wiliwili's h264_vita FFmpeg backend. */
+#include <pthread.h>
+
 #include <psp2/io/fcntl.h>
 #include <psp2/io/stat.h>
 #include <psp2/kernel/processmgr.h>
+#include <psp2/kernel/threadmgr.h>
 #include <psp2/rtc.h>
 
 #include "app.h"
@@ -17,6 +20,7 @@
 #include "ui/touch.h"
 #include "ui/ui.h"
 #include "yt/hd_helper.h"
+#include "yt/innertube.h"
 #include "yt/oauth.h"
 #include "yt/region.h"
 
@@ -49,6 +53,16 @@ unsigned int _newlib_heap_size_user = 128 * 1024 * 1024;
 const volatile char vt_segment_pad[4096] = { 1 };
 /* Video lists live in FetchTask structs on the main thread's stack. */
 unsigned int sceUserMainThreadStackSize = 2 * 1024 * 1024;
+
+/* Startup preload of the TV player script (yt_prepare_playback): the first
+ * video used to wait 25 s for it to load (measured 2026-12-29). It starts a
+ * few seconds in, so the home feed gets the network and the CPU first. */
+static void *prepare_thread(void *arg) {
+    (void)arg;
+    sceKernelDelayThread(4 * 1000 * 1000);
+    yt_prepare_playback();
+    return NULL;
+}
 
 int main(void) {
     if (vt_segment_pad[0] == 0) return 0; /* keeps the padding linked */
@@ -88,6 +102,15 @@ int main(void) {
                http_connected(), http_wifi_signal_percent());
         vt_thumbs_init();
         vt_decoder_init();
+        if (yt_oauth_logged_in()) {
+            pthread_attr_t attr;
+            pthread_attr_init(&attr);
+            pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+            pthread_t thread;
+            if (pthread_create(&thread, &attr, prepare_thread, NULL) != 0)
+                vt_log("prepare: cannot start the preload thread");
+            pthread_attr_destroy(&attr);
+        }
         if (!http_connected())
             vt_ui_toast(vt_str(S_NO_NETWORK), vt_str(S_CONNECT_WIFI), 180);
         list_screen_run();

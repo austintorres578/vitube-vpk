@@ -264,15 +264,17 @@ void player_screen_run(const yt_video_t *video) {
     vt_log("play %s: route decision hd=%d bot_gated=%d portrait=%d "
            "direct_short_side=%d good_enough=%d -> %s", video->video_id, is_hd,
            bot_gated, is_portrait, direct_short_side, direct_good_enough,
-           is_hd && !direct_good_enough ? "HLS first" : "direct");
+           is_hd && !direct_good_enough ? "HD first" : "direct");
     ret = -1;
     if (is_hd && !direct_good_enough) {
         ret = open_source_blocking(video->video_id, 1, &resolve.stream,
                                    quality, 100, 0, &cancel, &sources[cur],
                                    &player);
         if (cancel) return;
-        vt_log("play %s: HLS open ret=%d (%s)", video->video_id, ret,
-               ret == 0 ? "playing" : yt_last_error());
+        vt_log("play %s: HD open ret=%d (%s)", video->video_id, ret,
+               ret == 0 ? (sources[cur].is_sabr ? "playing over SABR"
+                                                : "playing over HLS")
+                        : yt_last_error());
         if (ret < 0 && resolve.stream.format_count > 0)
             vt_ui_toast(vt_str(S_HD_UNAVAILABLE),
                         vt_str(S_STARTING_LOWER_QUALITY), 100);
@@ -304,7 +306,8 @@ void player_screen_run(const yt_video_t *video) {
                resolve.stream.formats[quality].height, ret);
     }
     vt_log("play %s: result %s (source=%s)", video->video_id,
-           ret == 0 && player ? "PLAYING" : "FAILED", is_hd ? "HLS" : "direct");
+           ret == 0 && player ? "PLAYING" : "FAILED",
+           !is_hd ? "direct" : sources[cur].is_sabr ? "SABR" : "HLS");
     if (ret < 0 || !player) {
         run_playback_probe(video->video_id);
         /* Previously a failed open fell straight into the playback loop
@@ -602,7 +605,13 @@ void player_screen_run(const yt_video_t *video) {
                 }
             }
             if (vt_decoder_backend(player) == VT_DECODER_BACKEND_HARDWARE &&
-                sources[cur].is_hls && resolve.stream.format_count > 0) {
+                (sources[cur].is_hls ||
+                 /* SABR: once its own reopen (the direct-style stage
+                  * below) has been spent on this spot. */
+                 (sources[cur].is_sabr &&
+                  direct_error_retry_pos != UINT64_MAX &&
+                  status.position_ms < direct_error_retry_pos + 15000)) &&
+                resolve.stream.format_count > 0) {
                 uint64_t resume_ms = status.position_ms;
                 int was_paused = status.paused;
                 vt_log("hls error at %u ms -> direct fallback",

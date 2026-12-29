@@ -88,4 +88,32 @@ typedef struct {
     char reason[160];          /* human-readable error if not OK */
 } yt_stream_t;
 
+/* One adaptive format as SABR names it (see media/sabr.h). */
+typedef struct {
+    int itag;
+    int width, height, fps;
+    unsigned long long last_modified;  /* "lastModified", part of its id */
+    char xtags[256];                   /* "xtags", "" for most formats */
+    long long content_length;          /* 0 if unknown */
+} yt_sabr_format_t;
+
+/* What a SABR session needs from the player response: YouTube's own
+ * streaming protocol, the only way it serves HD to the signed-in TV client
+ * (measured 2026-12-29: 30 adaptive formats, none with a URL). */
+#define YT_SABR_CONFIG_MAX 4096
+#define YT_SABR_VIDEO_MAX 4
+typedef struct {
+    char video_id[YT_VIDEO_ID_LEN];
+    char url[YT_URL_MAX];              /* serverAbrStreamingUrl, n solved */
+    unsigned char config[YT_SABR_CONFIG_MAX]; /* videoPlaybackUstreamerConfig */
+    int config_len;
+    int client_name;                   /* InnerTube client id (7 = TVHTML5) */
+    char client_version[32];
+    int duration_ms;
+    /* H.264 MP4 video, at most 720p, best first; AAC MP4 audio. */
+    yt_sabr_format_t video[YT_SABR_VIDEO_MAX];
+    int video_count;
+    yt_sabr_format_t audio;
+} yt_sabr_t;
+
 #endif

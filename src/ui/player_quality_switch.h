@@ -35,6 +35,7 @@
 
 #include "media/hls.h"
 #include "media/remote_stream.h"
+#include "media/sabr.h"
 #include "media/vita_decoder.h"
 #include "yt/model.h"
 
@@ -55,8 +56,14 @@ typedef struct {
     VtRemoteStreamFactory remote;
     VtHlsStreamFactory hls_video;
     VtHlsStreamFactory hls_audio;
+    /* HD over SABR (media/sabr.h): one session serves both cursors. */
+    int is_sabr;
+    VtSabrSession *sabr;
 } PlayerSource;
 
+/* is_hls == 2 (VT_SOURCE_SABR) opens HD over SABR instead, url being the
+ * video id whose SABR description yt_sabr_get holds. */
+#define VT_SOURCE_SABR 2
 /* url is a media URL, or an HLS master playlist URL when is_hls. max_fps
  * (0 = no limit) caps the frame rate of the HLS variant picked — see
  * vt_hls_pick; live streams pass 30 because their 720p is usually 60. */

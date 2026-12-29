@@ -1,6 +1,7 @@
 /* ViTube — current TV client version and player script. See tvplayer.h. */
 #include "yt/tvplayer.h"
 
+#include <pthread.h>
 #include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -21,6 +22,9 @@
  * plenty, and the callers fall back to the old route meanwhile. */
 #define RETRY_MS 60000ULL
 
+/* The startup preload (yt_prepare_playback) and a video's resolve may both
+ * ask at once: one of them reads the page, the other waits for it. */
+static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static yt_tvplayer_t g_tv;
 static int g_have;
 static unsigned long long g_failed_at;
@@ -163,7 +167,7 @@ static void ensure_script(const char *path, volatile int *cancel) {
            g_tv.have_js, g_tv.sts);
 }
 
-int yt_tvplayer_get(yt_tvplayer_t *out, volatile int *cancel) {
+static int get_locked(yt_tvplayer_t *out, volatile int *cancel) {
     if (g_have) {
         *out = g_tv;
         return 0;
@@ -206,4 +210,11 @@ int yt_tvplayer_get(yt_tvplayer_t *out, volatile int *cancel) {
     }
     *out = g_tv;
     return 0;
+}
+
+int yt_tvplayer_get(yt_tvplayer_t *out, volatile int *cancel) {
+    pthread_mutex_lock(&g_lock);
+    int r = get_locked(out, cancel);
+    pthread_mutex_unlock(&g_lock);
+    return r;
 }

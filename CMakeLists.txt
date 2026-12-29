@@ -90,6 +90,7 @@ add_executable(${PROJECT_NAME}
   src/media/vita_decoder.c
   src/media/remote_stream.c
   src/media/hls.c
+  src/media/sabr.c
   src/ui/ui.c
   src/ui/touch.c
   src/ui/text_input.c

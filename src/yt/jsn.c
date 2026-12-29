@@ -360,7 +360,9 @@ static void *jsn_thread(void *opaque) {
     if (!g_ctx || strcmp(g_loaded_id, job->id) != 0) {
         if (load_player(job->path, job->id) < 0) return NULL;
     }
-    job->result = solve_locked(job->urls, job->count, job->url_cap);
+    /* count 0: only load the player, ahead of the first video. */
+    job->result = job->count > 0
+                ? solve_locked(job->urls, job->count, job->url_cap) : 0;
     size_t used = memory_used();
     if (job->result < 0 || used > JSN_KEEP_LIMIT) {
         vt_log("jsn: freeing the engine (%u KB in use%s)",
@@ -370,9 +372,9 @@ static void *jsn_thread(void *opaque) {
     return NULL;
 }
 
-int yt_jsn_solve(const char *player_path, const char *player_id, char **urls,
-                 int count, size_t url_cap, volatile int *cancel) {
-    if (count <= 0) return 0;
+static int run_job(const char *player_path, const char *player_id,
+                   char **urls, int count, size_t url_cap,
+                   volatile int *cancel) {
     pthread_mutex_lock(&g_lock);
     g_cancel = cancel;
     JsnJob job = { player_path, player_id, urls, count, url_cap, -1 };
@@ -390,4 +392,14 @@ int yt_jsn_solve(const char *player_path, const char *player_id, char **urls,
     g_cancel = NULL;
     pthread_mutex_unlock(&g_lock);
     return job.result;
+}
+
+int yt_jsn_solve(const char *player_path, const char *player_id, char **urls,
+                 int count, size_t url_cap, volatile int *cancel) {
+    if (count <= 0) return 0;
+    return run_job(player_path, player_id, urls, count, url_cap, cancel);
+}
+
+int yt_jsn_prepare(const char *player_path, const char *player_id) {
+    return run_job(player_path, player_id, NULL, 0, 0, NULL);
 }
