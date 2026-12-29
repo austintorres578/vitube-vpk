@@ -103,6 +103,20 @@ void player_screen_run(const yt_video_t *video) {
      * from here on is that the transport bar must not offer to seek. */
     int is_live = resolve.stream.is_live;
     if (is_live) is_hd = 1;
+    /* LOGIN_REQUIRED with no formats is, more often than not, not about the
+     * video at all: it is YouTube's "Sign in to confirm you're not a bot"
+     * gate answering the android client. The HLS route goes through a
+     * different client and host that the gate trips far less often, so it
+     * still gets a turn, whatever the HD preference says. Being signed in
+     * does not help here: player requests are always sent anonymously. */
+    int bot_gated = ret == 0 && !is_live &&
+                    resolve.stream.format_count == 0 &&
+                    strcmp(resolve.stream.playability, "LOGIN_REQUIRED") == 0;
+    if (bot_gated) {
+        vt_log("%s: direct resolve gated (LOGIN_REQUIRED), trying HLS",
+               video->video_id);
+        is_hd = 1;
+    }
     if (ret < 0) {
         vt_ui_toast(vt_str(S_VIDEO_UNPLAYABLE),
                     resolve.stream.reason[0] ? resolve.stream.reason
@@ -205,7 +219,7 @@ void player_screen_run(const yt_video_t *video) {
      * region, premiere) and offers no format: asking the HLS route as well
      * only produced a technical "HD unavailable" on top of the real reason.
      * A live stream is exempt — its progressive format count is always 0. */
-    if (!is_live && resolve.stream.format_count == 0 &&
+    if (!is_live && !bot_gated && resolve.stream.format_count == 0 &&
         resolve.stream.playability[0] &&
         strcmp(resolve.stream.playability, "OK") != 0) {
         vt_log("%s: not playable (%s), no formats", video->video_id,

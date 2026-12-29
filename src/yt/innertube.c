@@ -175,6 +175,12 @@ static int it_call(const char *endpoint, const char *fields,
     } else {
         headers[n++] = "X-Youtube-Client-Name: " IT_CLIENT_NAME_ID;
         headers[n++] = "X-Youtube-Client-Version: " IT_CLIENT_VERSION;
+        /* The android player call is the one that hits the "Sign in to
+         * confirm you're not a bot" gate first, and it used to go out with no
+         * visitor id at all, even when one had already been harvested from
+         * the home feed. The id is what gets a player request past that gate
+         * (see g_visitor_data), so it rides along here too. */
+        if (g_visitor_header[0]) headers[n++] = g_visitor_header;
     }
     const char *auth = NULL;
     if (with_auth && yt_oauth_logged_in()) {
@@ -535,14 +541,34 @@ int yt_hls_manifest(const char *video_id, volatile int *cancel,
 
 int yt_resolve_stream(const char *video_id, volatile int *cancel,
                       yt_stream_t *out) {
-    json_t *body = json_pack("{s:s,s:b,s:b}",
-                             "videoId", video_id,
-                             "contentCheckOk", 1,
-                             "racyCheckOk", 1);
-    http_buf_t buf = {0};
-    int ret = it_call("player", NULL, body, 0, IT_CLIENT_ANDROID, cancel,
+    /* Same seeding rule as yt_hls_manifest: a fresh process's first player
+     * request comes back LOGIN_REQUIRED ("Sign in to confirm you're not a
+     * bot") but carries the visitorData that it_call() latches onto. Repeat
+     * once only in that case. With an id already attached, a LOGIN_REQUIRED
+     * is the reputation gate itself, and hammering it makes it worse; the
+     * player then tries the HLS route instead (see player_screen.c). */
+    int had_visitor = g_visitor_header[0] != 0;
+    int attempts = had_visitor ? 1 : 2;
+    int ret = -1;
+    for (int attempt = 0; attempt < attempts; attempt++) {
+        json_t *body = json_pack("{s:s,s:b,s:b}",
+                                 "videoId", video_id,
+                                 "contentCheckOk", 1,
+                                 "racyCheckOk", 1);
+        http_buf_t buf = {0};
+        ret = it_call("player", NULL, body, 0, IT_CLIENT_ANDROID, cancel,
                       &buf);
-    if (ret == 0) ret = yt_parse_player(buf.data, buf.len, out);
-    http_buf_free(&buf);
+        if (ret == 0) ret = yt_parse_player(buf.data, buf.len, out);
+        http_buf_free(&buf);
+        if (ret < 0 || (cancel && *cancel)) return ret;
+        if (out->format_count > 0 || out->is_live ||
+            strcmp(out->playability, "LOGIN_REQUIRED") != 0)
+            return ret;
+        vt_log("resolve %s: LOGIN_REQUIRED (attempt %d/%d, visitor=%d)",
+               video_id, attempt + 1, attempts, g_visitor_header[0] != 0);
+        /* No id came back either: a repeat would send exactly the same
+         * request. */
+        if (!g_visitor_header[0]) break;
+    }
     return ret;
 }

@@ -1,0 +1,74 @@
+# Builds ViTube.vpk on every push and pull request, and on demand from the
+# Actions tab ("Run workflow"). The VPK is attached to each run as an artifact.
+name: Build VPK
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    env:
+      VITASDK: ${{ github.workspace }}/../vitasdk
+      # vdpm asks before installing unless told not to.
+      VDPM_NONINTERACTIVE: "1"
+
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Install VitaSDK
+        run: |
+          # The bootstrap insists on an install directory that does not exist
+          # yet, so the SDK is installed fresh on every run rather than cached.
+          export VITASDK="$(realpath -m "$VITASDK")"
+          echo "VITASDK=$VITASDK" >> "$GITHUB_ENV"
+          echo "$VITASDK/bin" >> "$GITHUB_PATH"
+          git clone --depth 1 https://github.com/vitasdk/vdpm "$RUNNER_TEMP/vdpm"
+          "$RUNNER_TEMP/vdpm/bootstrap-vitasdk.sh" --install-dir "$VITASDK"
+
+      - name: Install VitaSDK packages
+        run: |
+          # What CMakeLists.txt and the vendored packages link against.
+          # mbedtls must be the 3.x package (build-curl-mbedtls.sh checks);
+          # it is not part of vdpm's install-all list, so it is named here.
+          vdpm install libvita2d freetype libpng libjpeg-turbo bzip2 zlib \
+            zstd mbedtls
+
+      # Both dependency builds are pinned (commits, tarball hashes, patches),
+      # so their output only changes when one of those files does.
+      - name: Restore built dependencies
+        id: deps-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            external/vita-hw-decoder/build/deps/ffmpeg-vita-hw
+            external/vita-https/build/deps/curl-mbedtls
+          key: deps-${{ runner.os }}-${{ hashFiles('external/vita-hw-decoder/tools/**', 'external/vita-hw-decoder/DEPENDENCIES.lock', 'external/vita-https/tools/build-curl-mbedtls.sh', 'external/vita-https/patches/**', 'external/vita-https/DEPENDENCIES.lock') }}
+
+      - name: Build FFmpeg (h264_vita)
+        if: steps.deps-cache.outputs.cache-hit != 'true'
+        working-directory: external/vita-hw-decoder
+        run: VITAWAVE_FFMPEG_JOBS="$(nproc)" ./tools/build-ffmpeg.sh
+
+      - name: Build curl + Mbed TLS
+        if: steps.deps-cache.outputs.cache-hit != 'true'
+        working-directory: external/vita-https
+        run: VITA_HTTPS_BUILD_JOBS="$(nproc)" ./tools/build-curl-mbedtls.sh
+
+      - name: Build ViTube
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --parallel "$(nproc)"
+
+      - name: Upload VPK
+        uses: actions/upload-artifact@v4
+        with:
+          name: ViTube-${{ github.sha }}
+          path: build/ViTube.vpk
+          if-no-files-found: error
