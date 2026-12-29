@@ -41,10 +41,21 @@
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 " \
     "(KHTML, like Gecko) Version/26.0 Safari/605.1.15"
 
+/* iOS: measured 2026-12-29 from a network that the bot gate refuses for
+ * every other anonymous client, this one still answered OK with plain
+ * adaptive URLs (no cipher, no n parameter) — but those URLs stop serving
+ * after the first ~3-5 MB without a PO token (HTTP 403). It is here for the
+ * diagnostic probe, signed in and out, not as a playback route. */
+#define IT_IOS_VERSION "20.10.4"
+#define IT_IOS_UA \
+    "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like " \
+    "Mac OS X;)"
+
 typedef enum {
     IT_CLIENT_ANDROID = 0,
     IT_CLIENT_TV,
-    IT_CLIENT_VISIONOS
+    IT_CLIENT_VISIONOS,
+    IT_CLIENT_IOS
 } it_client_t;
 
 /* fields filter: trims list responses from ~2 MB to a few hundred KB.
@@ -108,6 +119,7 @@ static const char *client_label(it_client_t client) {
     switch (client) {
     case IT_CLIENT_TV: return "TVHTML5";
     case IT_CLIENT_VISIONOS: return "VISIONOS";
+    case IT_CLIENT_IOS: return "IOS";
     default: return "ANDROID";
     }
 }
@@ -204,6 +216,10 @@ static void log_player_response(unsigned req, it_client_t client,
 
     json_t *sd = json_object_get(root, "streamingData");
     int playable = 0;
+    /* Any stream link at all, playable here or not. Stream URLs carry the
+     * console's public IP address, so a response that has any is never
+     * saved to disk whole. */
+    int has_links = 0;
     if (sd) {
         char progressive[224], adaptive[224];
         describe_formats(json_object_get(sd, "formats"), progressive,
@@ -225,6 +241,9 @@ static void log_player_response(unsigned req, it_client_t client,
         json_t *f;
         json_array_foreach(json_object_get(sd, "formats"), i, f)
             if (json_object_get(f, "url")) playable = 1;
+        has_links = playable;
+        json_array_foreach(json_object_get(sd, "adaptiveFormats"), i, f)
+            if (json_object_get(f, "url")) has_links = 1;
     } else {
         vt_log("req#%u streamingData: (none)", req);
     }
@@ -237,11 +256,12 @@ static void log_player_response(unsigned req, it_client_t client,
 
     vt_log("req#%u player verdict: client=%s status=%s playable_here=%d", req,
            client_label(client), status ? status : "(none)", playable);
-    if (!playable) {
+    if (!has_links) {
         char name[64];
         snprintf(name, sizeof name, "last_player_fail_%s.json",
                  client == IT_CLIENT_VISIONOS ? "visionos"
-                 : client == IT_CLIENT_TV ? "tv" : "android");
+                 : client == IT_CLIENT_TV ? "tv"
+                 : client == IT_CLIENT_IOS ? "ios" : "android");
         vt_log_save(name, data, len);
     }
     json_decref(root);
@@ -274,6 +294,18 @@ static json_t *client_context(it_client_t client) {
             "gl", yt_region_gl(),
             "timeZone", "UTC",
             "utcOffsetMinutes", 0);
+    if (client == IT_CLIENT_IOS)
+        return json_pack("{s:{s:s,s:s,s:s,s:s,s:s,s:s,s:s,s:s,s:s}}",
+            "client",
+            "clientName", "IOS",
+            "clientVersion", IT_IOS_VERSION,
+            "deviceMake", "Apple",
+            "deviceModel", "iPhone16,2",
+            "userAgent", IT_IOS_UA,
+            "osName", "iPhone",
+            "osVersion", "18.3.2.22D82",
+            "hl", yt_region_hl(),
+            "gl", yt_region_gl());
     if (client == IT_CLIENT_TV)
         return json_pack("{s:{s:s,s:s,s:s,s:s}}",
             "client",
@@ -328,6 +360,11 @@ static int it_call(const char *endpoint, const char *fields,
         headers[n++] = "X-Youtube-Client-Version: " IT_VISION_VERSION;
         headers[n++] = "User-Agent: " IT_VISION_UA;
         headers[n++] = "Origin: https://www.youtube.com";
+        if (g_visitor_header[0]) headers[n++] = g_visitor_header;
+    } else if (client == IT_CLIENT_IOS) {
+        headers[n++] = "X-Youtube-Client-Name: 5";
+        headers[n++] = "X-Youtube-Client-Version: " IT_IOS_VERSION;
+        headers[n++] = "User-Agent: " IT_IOS_UA;
         if (g_visitor_header[0]) headers[n++] = g_visitor_header;
     } else {
         headers[n++] = "X-Youtube-Client-Name: " IT_CLIENT_NAME_ID;
@@ -641,10 +678,64 @@ int yt_subscribe(const char *channel_id, int subscribe, volatile int *cancel) {
     return ret;
 }
 
+/* One VISIONOS player request for the HLS manifest. Returns 0 with url_out
+ * filled, 1 when YouTube answered without a manifest (*login_required says
+ * whether that answer was the LOGIN_REQUIRED gate), <0 from it_call on a
+ * transport or HTTP failure. */
+static int hls_attempt(const char *video_id, int with_auth,
+                       volatile int *cancel, char *url_out, size_t url_cap,
+                       int *login_required, const char *what) {
+    *login_required = 0;
+    json_t *body = json_pack(
+        "{s:s,s:b,s:b,s:{s:{s:s}}}",
+        "videoId", video_id,
+        "contentCheckOk", 1,
+        "racyCheckOk", 1,
+        "playbackContext", "contentPlaybackContext",
+        "html5Preference", "HTML5_PREF_WANTS");
+    http_buf_t buf = {0};
+    int ret = it_call("player", NULL, body, with_auth, IT_CLIENT_VISIONOS,
+                      cancel, &buf);
+    if (ret < 0) {
+        http_buf_free(&buf);
+        return ret;
+    }
+    json_error_t err;
+    json_t *root = buf.data ? json_loads(buf.data, 0, &err) : NULL;
+    const char *manifest = json_string_value(json_object_get(
+        json_object_get(root, "streamingData"), "hlsManifestUrl"));
+    const char *status = json_string_value(json_object_get(
+        json_object_get(root, "playabilityStatus"), "status"));
+    ret = 1;
+    if (manifest && manifest[0]) {
+        snprintf(url_out, url_cap, "%s", manifest);
+        vt_log("hls %s: manifest ready (%s)", video_id, what);
+        ret = 0;
+    } else {
+        vt_log("hls %s: no manifest, playability=%s (%s, resp=%u B)",
+               video_id, status ? status : "?", what, out_len(&buf));
+        *login_required = status && strcmp(status, "LOGIN_REQUIRED") == 0;
+        /* YouTube's own words first ("Dieses Video ist privat", "Sign in to
+         * confirm your age"), the status enum only as a fallback: the enum
+         * is what the viewer used to see. */
+        const char *why = json_string_value(json_object_get(
+            json_object_get(root, "playabilityStatus"), "reason"));
+        if (why && why[0])
+            snprintf(g_last_error, sizeof g_last_error, "%s", why);
+        else
+            snprintf(g_last_error, sizeof g_last_error, "HLS: %s",
+                     status ? status : vt_str(S_ERR_NO_STREAM_DATA));
+    }
+    if (root) json_decref(root);
+    http_buf_free(&buf);
+    return ret;
+}
+
 int yt_hls_manifest(const char *video_id, volatile int *cancel,
                     char *url_out, size_t url_cap) {
     if (!video_id || !url_out || url_cap == 0) return -1;
     url_out[0] = '\0';
+    int login_required = 0;
 
     /* Retry exists only to seed the visitor id, and only when we start
      * without one: the very first player request a fresh process makes comes
@@ -660,52 +751,33 @@ int yt_hls_manifest(const char *video_id, volatile int *cancel,
     int had_visitor = g_visitor_header[0] != 0;
     int attempts = had_visitor ? 1 : 2;
     for (int attempt = 0; attempt < attempts; attempt++) {
-        /* playbackContext mirrors what yt-dlp sends for this client. */
-        json_t *body = json_pack(
-            "{s:s,s:b,s:b,s:{s:{s:s}}}",
-            "videoId", video_id,
-            "contentCheckOk", 1,
-            "racyCheckOk", 1,
-            "playbackContext", "contentPlaybackContext",
-            "html5Preference", "HTML5_PREF_WANTS");
-        http_buf_t buf = {0};
-        int ret = it_call("player", NULL, body, 0, IT_CLIENT_VISIONOS, cancel,
-                          &buf);
-        if (ret < 0) {
-            http_buf_free(&buf);
-            return ret;
-        }
-        json_error_t err;
-        json_t *root = buf.data ? json_loads(buf.data, 0, &err) : NULL;
-        const char *manifest = json_string_value(json_object_get(
-            json_object_get(root, "streamingData"), "hlsManifestUrl"));
-        const char *status = json_string_value(json_object_get(
-            json_object_get(root, "playabilityStatus"), "status"));
-        if (manifest && manifest[0]) {
-            snprintf(url_out, url_cap, "%s", manifest);
-            vt_log("hls %s: manifest ready (attempt %d/%d)", video_id,
-                   attempt + 1, attempts);
-        } else {
-            vt_log("hls %s: no manifest, playability=%s (attempt %d/%d, "
-                   "resp=%u B)", video_id, status ? status : "?", attempt + 1,
-                   attempts, out_len(&buf));
-            /* YouTube's own words first ("Dieses Video ist privat", "Sign
-             * in to confirm your age"), the status enum only as a fallback:
-             * the enum is what the viewer used to see. */
-            const char *why = json_string_value(json_object_get(
-                json_object_get(root, "playabilityStatus"), "reason"));
-            if (why && why[0])
-                snprintf(g_last_error, sizeof g_last_error, "%s", why);
-            else
-                snprintf(g_last_error, sizeof g_last_error, "HLS: %s",
-                         status ? status : vt_str(S_ERR_NO_STREAM_DATA));
-        }
-        if (root) json_decref(root);
-        http_buf_free(&buf);
-        if (url_out[0]) return 0;
+        char what[32];
+        snprintf(what, sizeof what, "anonymous, attempt %d/%d", attempt + 1,
+                 attempts);
+        int ret = hls_attempt(video_id, 0, cancel, url_out, url_cap,
+                              &login_required, what);
+        if (ret == 0) return 0;
+        if (ret < 0) return ret;
+        if (cancel && *cancel) return -1;
         /* Only a first, seeding attempt is worth repeating; if it still did
          * not produce a visitor id, there is nothing new to send. */
         if (!g_visitor_header[0]) break;
+    }
+
+    /* "Sign in to confirm you're not a bot" is YouTube asking for exactly
+     * what a signed-in user has: try once more with the account's token.
+     * Whether YouTube honours the TV device token on this client is what
+     * this attempt finds out (see the log line it leaves). If it fails at
+     * the HTTP level, the viewer still sees YouTube's own reason from the
+     * anonymous answer rather than a bare "HTTP 400". */
+    if (login_required && yt_oauth_logged_in() && !(cancel && *cancel)) {
+        char anon_error[sizeof g_last_error];
+        snprintf(anon_error, sizeof anon_error, "%s", g_last_error);
+        int ret = hls_attempt(video_id, 1, cancel, url_out, url_cap,
+                              &login_required, "signed in");
+        if (ret == 0) return 0;
+        if (ret < 0)
+            snprintf(g_last_error, sizeof g_last_error, "%s", anon_error);
     }
     return -1;
 }
@@ -742,4 +814,253 @@ int yt_resolve_stream(const char *video_id, volatile int *cancel,
         if (!g_visitor_header[0]) break;
     }
     return ret;
+}
+
+/* --- one-shot playback probe ---------------------------------------------
+ *
+ * When a video cannot be played, this asks YouTube for it once more through
+ * several clients, signed in and anonymous, and for every answer that hands
+ * out links it checks whether those links really serve data: a short range
+ * at the start AND one deep inside the file, because links issued without a
+ * PO token answer the first few megabytes and then 403 (measured
+ * 2026-12-29 on the iOS client). Everything lands in the log; nothing here
+ * changes playback. Stream URLs carry the console's IP address, so only
+ * their host is logged, never the URL itself. Runs once per app start. */
+
+static int g_probe_done;
+
+static void url_host(const char *url, char *out, size_t cap) {
+    const char *p = strstr(url, "://");
+    p = p ? p + 3 : url;
+    size_t n = strcspn(p, "/?");
+    if (n >= cap) n = cap - 1;
+    memcpy(out, p, n);
+    out[n] = '\0';
+}
+
+/* GET one byte range; returns the HTTP status (0 on transport error). */
+static long probe_range(unsigned req, const char *what, const char *url,
+                        long long from, long long to, volatile int *cancel) {
+    char range[64];
+    snprintf(range, sizeof range, "Range: bytes=%lld-%lld", from, to);
+    const char *headers[] = { range, NULL };
+    http_buf_t buf = {0};
+    long status = 0;
+    char host[96];
+    url_host(url, host, sizeof host);
+    unsigned long long started = vt_log_ms();
+    int ret = http_get(url, headers, cancel, &buf, &status);
+    vt_log("probe#%u   %s @%s bytes %lld-%lld: %s HTTP %ld, %u bytes, %llu ms",
+           req, what, host, from, to, ret < 0 ? http_error_string(ret) : "ok",
+           ret < 0 ? 0L : status, out_len(&buf), vt_log_ms() - started);
+    http_buf_free(&buf);
+    return ret < 0 ? 0 : status;
+}
+
+/* The n-th (0-based) URI line of a playlist, copied into out. */
+static int playlist_uri(const char *text, int index, char *out, size_t cap) {
+    int seen = 0;
+    const char *p = text;
+    while (p && *p) {
+        const char *end = strchr(p, '\n');
+        size_t len = end ? (size_t)(end - p) : strlen(p);
+        if (len && p[len - 1] == '\r') len--;
+        if (len && p[0] != '#') {
+            if (seen == index) {
+                if (len >= cap) return -1;
+                memcpy(out, p, len);
+                out[len] = '\0';
+                return 0;
+            }
+            seen++;
+        }
+        p = end ? end + 1 : NULL;
+    }
+    return -1;
+}
+
+static int playlist_uri_count(const char *text) {
+    int n = 0;
+    const char *p = text;
+    while (p && *p) {
+        const char *end = strchr(p, '\n');
+        if (p[0] != '#' && p[0] != '\n' && p[0] != '\r') n++;
+        p = end ? end + 1 : NULL;
+    }
+    return n;
+}
+
+/* Master playlist -> first variant -> one segment from its middle. */
+static int probe_hls(unsigned req, const char *manifest, volatile int *cancel) {
+    http_buf_t master = {0};
+    long status = 0;
+    int ret = http_get(manifest, NULL, cancel, &master, &status);
+    vt_log("probe#%u   hls master: %s HTTP %ld, %u bytes", req,
+           ret < 0 ? http_error_string(ret) : "ok", ret < 0 ? 0L : status,
+           out_len(&master));
+    int works = 0;
+    char *variant = malloc(YT_URL_MAX);
+    if (ret == 0 && status == 200 && master.data && variant &&
+        playlist_uri(master.data, 0, variant, YT_URL_MAX) == 0) {
+        http_buf_t media = {0};
+        ret = http_get(variant, NULL, cancel, &media, &status);
+        int segments = media.data ? playlist_uri_count(media.data) : 0;
+        vt_log("probe#%u   hls variant: %s HTTP %ld, %u bytes, %d segments",
+               req, ret < 0 ? http_error_string(ret) : "ok",
+               ret < 0 ? 0L : status, out_len(&media), segments);
+        char *segment = malloc(YT_URL_MAX);
+        if (ret == 0 && status == 200 && segments > 0 && segment &&
+            playlist_uri(media.data, segments / 2, segment, YT_URL_MAX) == 0) {
+            long s = probe_range(req, "hls mid segment", segment, 0, 65535,
+                                 cancel);
+            works = s == 200 || s == 206;
+        }
+        free(segment);
+        http_buf_free(&media);
+    }
+    free(variant);
+    http_buf_free(&master);
+    return works;
+}
+
+/* Best plain-URL format to test: H.264 video up to 720p, else anything. */
+static json_t *pick_probe_format(json_t *sd, int want_audio) {
+    json_t *best = NULL;
+    int best_h = -1;
+    const char *lists[] = { "formats", "adaptiveFormats" };
+    for (int l = 0; l < 2; l++) {
+        size_t i;
+        json_t *f;
+        json_array_foreach(json_object_get(sd, lists[l]), i, f) {
+            if (!json_object_get(f, "url")) continue;
+            const char *mime =
+                json_string_value(json_object_get(f, "mimeType"));
+            if (!mime) continue;
+            if (want_audio) {
+                if (strncmp(mime, "audio/mp4", 9) == 0) return f;
+                continue;
+            }
+            if (strncmp(mime, "video/mp4", 9) != 0 || !strstr(mime, "avc1"))
+                continue;
+            int h = (int)json_integer_value(json_object_get(f, "height"));
+            if (h <= 720 && h > best_h) {
+                best = f;
+                best_h = h;
+            }
+        }
+    }
+    return best;
+}
+
+static int probe_direct(unsigned req, json_t *sd, volatile int *cancel) {
+    int works = 1, tested = 0;
+    for (int audio = 0; audio < 2; audio++) {
+        json_t *f = pick_probe_format(sd, audio);
+        if (!f) {
+            vt_log("probe#%u   no plain-URL %s format to test", req,
+                   audio ? "audio/mp4" : "H.264 video");
+            continue;
+        }
+        const char *url = json_string_value(json_object_get(f, "url"));
+        const char *clen_s =
+            json_string_value(json_object_get(f, "contentLength"));
+        long long clen = clen_s ? atoll(clen_s) : 0;
+        int itag = (int)json_integer_value(json_object_get(f, "itag"));
+        char what[64];
+        snprintf(what, sizeof what, "itag %d (%lld bytes) start", itag, clen);
+        long head = probe_range(req, what, url, 0, 65535, cancel);
+        /* Deep enough to be past the no-PO-token allowance (it ran out
+         * between 3 and 5 MB in the 2026-12-29 measurement). */
+        long long from = clen > 12000000LL ? 10000000LL
+                       : clen > 131072 ? clen / 2 : 0;
+        snprintf(what, sizeof what, "itag %d deep", itag);
+        long deep = probe_range(req, what, url, from, from + 65535, cancel);
+        tested++;
+        if (!((head == 206 || head == 200) && (deep == 206 || deep == 200)))
+            works = 0;
+    }
+    return tested && works;
+}
+
+typedef struct {
+    const char *label;
+    it_client_t client;
+    int with_auth;
+} probe_case_t;
+
+void yt_player_probe(const char *video_id, volatile int *cancel) {
+    if (g_probe_done || !video_id) return;
+    g_probe_done = 1;
+    int signed_in = yt_oauth_logged_in();
+    vt_log("probe %s: ===== playback probe (signed_in=%d) =====", video_id,
+           signed_in);
+    static const probe_case_t cases[] = {
+        { "VISIONOS signed-in", IT_CLIENT_VISIONOS, 1 },
+        { "IOS signed-in", IT_CLIENT_IOS, 1 },
+        { "TVHTML5 signed-in", IT_CLIENT_TV, 1 },
+        { "ANDROID signed-in", IT_CLIENT_ANDROID, 1 },
+        { "IOS anonymous", IT_CLIENT_IOS, 0 },
+    };
+    char summary[(int)(sizeof cases / sizeof cases[0])][128];
+    int count = 0;
+    for (size_t c = 0; c < sizeof cases / sizeof cases[0]; c++) {
+        const probe_case_t *pc = &cases[c];
+        if (cancel && *cancel) break;
+        if (pc->with_auth && !signed_in) {
+            snprintf(summary[count++], sizeof summary[0],
+                     "%-20s skipped (not signed in)", pc->label);
+            continue;
+        }
+        json_t *body = pc->client == IT_CLIENT_VISIONOS
+            ? json_pack("{s:s,s:b,s:b,s:{s:{s:s}}}", "videoId", video_id,
+                        "contentCheckOk", 1, "racyCheckOk", 1,
+                        "playbackContext", "contentPlaybackContext",
+                        "html5Preference", "HTML5_PREF_WANTS")
+            : json_pack("{s:s,s:b,s:b}", "videoId", video_id,
+                        "contentCheckOk", 1, "racyCheckOk", 1);
+        vt_log("probe %s: --- case %s ---", video_id, pc->label);
+        http_buf_t buf = {0};
+        unsigned req = g_req_seq + 1; /* it_call numbers it next */
+        int ret = it_call("player", NULL, body, pc->with_auth, pc->client,
+                          cancel, &buf);
+        if (ret < 0) {
+            snprintf(summary[count++], sizeof summary[0],
+                     "%-20s request failed (%s)", pc->label, g_last_error);
+            http_buf_free(&buf);
+            continue;
+        }
+        json_error_t err;
+        json_t *root = buf.data ? json_loads(buf.data, 0, &err) : NULL;
+        const char *status = json_string_value(json_object_get(
+            json_object_get(root, "playabilityStatus"), "status"));
+        json_t *sd = json_object_get(root, "streamingData");
+        const char *hls =
+            json_string_value(json_object_get(sd, "hlsManifestUrl"));
+        int ciphered = 0, plain = 0;
+        const char *lists[] = { "formats", "adaptiveFormats" };
+        for (int l = 0; l < 2; l++) {
+            size_t i;
+            json_t *f;
+            json_array_foreach(json_object_get(sd, lists[l]), i, f) {
+                if (json_object_get(f, "url")) plain++;
+                else if (json_object_get(f, "signatureCipher") ||
+                         json_object_get(f, "cipher")) ciphered++;
+            }
+        }
+        int hls_works = hls ? probe_hls(req, hls, cancel) : 0;
+        int direct_works = plain ? probe_direct(req, sd, cancel) : 0;
+        snprintf(summary[count++], sizeof summary[0],
+                 "%-20s status=%s hls=%s direct=%s ciphered=%d -> %s",
+                 pc->label, status ? status : "(none)",
+                 hls ? (hls_works ? "WORKS" : "fails") : "none",
+                 plain ? (direct_works ? "WORKS" : "fails") : "none",
+                 ciphered,
+                 hls_works || direct_works ? "PLAYABLE" : "no");
+        if (root) json_decref(root);
+        http_buf_free(&buf);
+    }
+    vt_log("probe %s: ===== summary =====", video_id);
+    for (int i = 0; i < count; i++)
+        vt_log("probe   %s", summary[i]);
+    vt_log("probe %s: ===== end =====", video_id);
 }

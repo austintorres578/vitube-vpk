@@ -54,6 +54,13 @@ int yt_resolve_stream(const char *video_id, volatile int *cancel,
 int yt_hls_manifest(const char *video_id, volatile int *cancel,
                     char *url_out, size_t url_cap);
 
+/* Diagnostics only: after a video failed to play, asks YouTube for it through
+ * several clients (signed in and anonymous) and tests whether the links each
+ * one returns really serve data, writing the results to the log. Blocking
+ * (several seconds); runs at most once per app start. Changes nothing about
+ * playback. */
+void yt_player_probe(const char *video_id, volatile int *cancel);
+
 /* Human-readable cause of the last failed/empty API call ("" if none). */
 const char *yt_last_error(void);
 

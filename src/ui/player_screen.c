@@ -63,6 +63,30 @@ static int resolve_task(void *opaque) {
     return yt_resolve_stream(task->video_id, task->cancel, &task->stream);
 }
 
+/* After a video failed to open: one diagnostic pass (see yt_player_probe),
+ * behind the usual spinner so Circle can cut it short. Only the first
+ * failure of a run does anything; later calls return at once. */
+typedef struct {
+    const char *video_id;
+    volatile int *cancel;
+} ProbeTask;
+
+static int probe_task(void *opaque) {
+    ProbeTask *task = opaque;
+    yt_player_probe(task->video_id, task->cancel);
+    return 0;
+}
+
+static void run_playback_probe(const char *video_id) {
+    static volatile int probe_cancel;
+    static int probed;
+    if (probed) return;
+    probed = 1;
+    probe_cancel = 0;
+    ProbeTask task = { video_id, &probe_cancel };
+    vt_ui_run_task(vt_str(S_LOADING_VIDEO), probe_task, &task, &probe_cancel);
+}
+
 typedef struct {
     VtDecoderPlayer *player;
     uint64_t position_ms;
@@ -262,6 +286,7 @@ void player_screen_run(const yt_video_t *video) {
              * — a silent return to the list reads as a crash. */
             vt_log("%s: hls-only open failed ret=%d (live=%d), giving up",
                    video->video_id, ret, is_live);
+            run_playback_probe(video->video_id);
             vt_ui_toast(vt_str(S_VIDEO_UNPLAYABLE),
                         resolve.stream.reason[0] ? resolve.stream.reason
                                                  : vt_str(S_NETWORK_ERROR),
@@ -281,6 +306,7 @@ void player_screen_run(const yt_video_t *video) {
     vt_log("play %s: result %s (source=%s)", video->video_id,
            ret == 0 && player ? "PLAYING" : "FAILED", is_hd ? "HLS" : "direct");
     if (ret < 0 || !player) {
+        run_playback_probe(video->video_id);
         /* Previously a failed open fell straight into the playback loop
          * with a NULL player: a black screen that only Circle could leave. */
         vt_ui_toast(vt_str(S_VIDEO_UNPLAYABLE),
