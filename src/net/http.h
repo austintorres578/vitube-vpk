@@ -28,6 +28,11 @@ int http_get(const char *url, const char *const *extra_headers,
              volatile int *cancel_flag, http_buf_t *out, long *status);
 
 /* Readable name for a transport error code returned by the calls above. */
+/* GET for large files (the in-app updater): 5-minute ceiling, and aborts
+ * only when the transfer stalls. */
+int http_get_download(const char *url, volatile int *cancel_flag,
+                      http_buf_t *out, long *status);
+
 const char *http_error_string(int error);
 
 /* Wi-Fi signal strength in percent, or -1 when unknown. */
