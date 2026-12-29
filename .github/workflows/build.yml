@@ -73,7 +73,18 @@ jobs:
             -DVITUBE_BUILD_ID="${GITHUB_SHA::7}" \
             -DVITUBE_BUILD_NUMBER="${{ github.run_number }}" \
             -DVITUBE_UPDATE_REPO="${{ github.repository }}"
-          cmake --build build --parallel "$(nproc)"
+          # Failures are repeated as an annotation: those show on the run's
+          # page and through the API without signing in, unlike the log.
+          set +e
+          cmake --build build --parallel "$(nproc)" 2>&1 | tee build.log
+          status=${PIPESTATUS[0]}
+          set -e
+          if [ "$status" -ne 0 ]; then
+            msg="$(grep -E 'error|Error|undefined reference|overlaps|warning: implicit' build.log \
+              | head -40 | sed 's/%/%25/g' | awk 'BEGIN{ORS="%0A"} {print}')"
+            echo "::error title=Build ViTube failed::${msg}"
+            exit "$status"
+          fi
 
       - name: Upload VPK
         uses: actions/upload-artifact@v4
