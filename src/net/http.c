@@ -55,10 +55,12 @@ int http_connected(void) {
     return vita_https_is_connected();
 }
 
-static int perform(const char *method, const char *url,
-                   const char *content_type, const void *body, size_t body_len,
-                   const char *const *extra_headers,
-                   volatile int *cancel_flag, http_buf_t *out, long *status) {
+static int perform_with(VitaHttpsClient *client, const char *method,
+                        const char *url, const char *content_type,
+                        const void *body, size_t body_len,
+                        const char *const *extra_headers,
+                        volatile int *cancel_flag, http_buf_t *out,
+                        long *status) {
     if (out) { out->len = 0; if (out->data) out->data[0] = '\0'; }
 
     const char *headers[10];
@@ -83,12 +85,20 @@ static int perform(const char *method, const char *url,
         .cancel_flag = cancel_flag,
     };
     VitaHttpsResponse response = {0};
-    int ret = vita_https_perform(g_client, &request, &response);
+    int ret = vita_https_perform(client, &request, &response);
     if (status) *status = response.status_code;
     /* HTTP-level errors (4xx/5xx) still produced a response body. */
     if (ret == VITA_HTTPS_ERROR_HTTP_STATUS && response.status_code > 0)
         return 0;
     return ret;
+}
+
+static int perform(const char *method, const char *url,
+                   const char *content_type, const void *body, size_t body_len,
+                   const char *const *extra_headers,
+                   volatile int *cancel_flag, http_buf_t *out, long *status) {
+    return perform_with(g_client, method, url, content_type, body, body_len,
+                        extra_headers, cancel_flag, out, status);
 }
 
 int http_post(const char *url, const char *content_type, const void *body,
@@ -102,6 +112,26 @@ int http_get(const char *url, const char *const *extra_headers,
              volatile int *cancel_flag, http_buf_t *out, long *status) {
     return perform(NULL, url, NULL, NULL, 0, extra_headers, cancel_flag, out,
                    status);
+}
+
+/* A client of its own for large downloads (the in-app updater): no ceiling
+ * on the whole transfer worth speaking of, only on a stalled one. Created per
+ * call because it is used once in a while, not per frame. */
+int http_get_download(const char *url, volatile int *cancel_flag,
+                      http_buf_t *out, long *status) {
+    VitaHttpsClientConfig config = {
+        .user_agent = "ViTube-updater",
+        .connect_timeout_ms = 15000,
+        .request_timeout_ms = 300000,
+        .low_speed_bytes_per_second = 1024,
+        .low_speed_seconds = 30,
+    };
+    VitaHttpsClient *client = vita_https_client_create(&config);
+    if (!client) return VITA_HTTPS_ERROR_OUT_OF_MEMORY;
+    int ret = perform_with(client, NULL, url, NULL, NULL, 0, NULL,
+                           cancel_flag, out, status);
+    vita_https_client_destroy(client);
+    return ret;
 }
 
 const char *http_error_string(int error) {

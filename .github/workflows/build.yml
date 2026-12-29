@@ -1,5 +1,8 @@
 # Builds ViTube.vpk on every push and pull request, and on demand from the
 # Actions tab ("Run workflow"). The VPK is attached to each run as an artifact.
+# A build of main is also published as a GitHub Release tagged build-<run
+# number>; the app compiles in that same number and its updater (Version row
+# on the More tab) installs any release with a larger one.
 name: Build VPK
 
 on:
@@ -13,6 +16,9 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-24.04
+    # Write access is for publishing the release (last step, main only).
+    permissions:
+      contents: write
     env:
       VITASDK: ${{ github.workspace }}/../vitasdk
       # vdpm asks before installing unless told not to.
@@ -64,7 +70,9 @@ jobs:
       - name: Build ViTube
         run: |
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
-            -DVITUBE_BUILD_ID="${GITHUB_SHA::7}"
+            -DVITUBE_BUILD_ID="${GITHUB_SHA::7}" \
+            -DVITUBE_BUILD_NUMBER="${{ github.run_number }}" \
+            -DVITUBE_UPDATE_REPO="${{ github.repository }}"
           cmake --build build --parallel "$(nproc)"
 
       - name: Upload VPK
@@ -73,3 +81,22 @@ jobs:
           name: ViTube-${{ github.sha }}
           path: build/ViTube.vpk
           if-no-files-found: error
+
+      - name: Publish release
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="build-${{ github.run_number }}"
+          subject="$(git log -1 --format=%s "$GITHUB_SHA")"
+          notes="$(printf 'Commit %s: %s\n\nInstall with VitaShell, or from ViTube itself: More tab -> Version -> Check for updates.' "${GITHUB_SHA::7}" "$subject")"
+          # A re-run keeps its run number: replace the asset instead.
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" build/ViTube.vpk --clobber
+            exit 0
+          fi
+          gh release create "$tag" build/ViTube.vpk \
+            --target "$GITHUB_SHA" \
+            --title "ViTube build ${{ github.run_number }}" \
+            --notes "$notes" \
+            --latest

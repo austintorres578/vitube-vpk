@@ -3,6 +3,9 @@
 #define VITUBE_APP_H
 
 #define VITUBE_VERSION "2.0"
+/* Must match VITA_TITLEID in CMakeLists.txt: the updater writes into
+ * ux0:app/<this>. */
+#define VITUBE_TITLE_ID "VTUB00001"
 #define VITUBE_DATA_DIR "ux0:data/ViTube"
 #define VITUBE_OAUTH_PATH VITUBE_DATA_DIR "/oauth.json"
 #define VITUBE_HD_PREF_PATH VITUBE_DATA_DIR "/hd.flag"

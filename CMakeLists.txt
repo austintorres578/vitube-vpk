@@ -95,6 +95,7 @@ add_executable(${PROJECT_NAME}
   src/ui/strings_it.c
   src/ui/strings_fr.c
   src/ui/login_screen.c
+  src/update.c
 )
 
 target_include_directories(${PROJECT_NAME} PRIVATE
@@ -108,8 +109,16 @@ target_include_directories(${PROJECT_NAME} PRIVATE
 # Written into the first line of log.txt, so a log names the source it came
 # from. The GitHub workflow passes the commit; a local build says "local".
 set(VITUBE_BUILD_ID "local" CACHE STRING "Build identifier shown in the log")
+# In-app updates (src/update.c): the build number is the workflow run number,
+# and releases are tagged build-<that number>; 0 = local build. The repository
+# is where the updater looks for those releases.
+set(VITUBE_BUILD_NUMBER "0" CACHE STRING "Release build number (0 = local)")
+set(VITUBE_UPDATE_REPO "austintorres578/vitube-vpk" CACHE STRING
+  "GitHub owner/repo whose releases the in-app updater installs")
 target_compile_definitions(${PROJECT_NAME} PRIVATE
-  "VITUBE_BUILD_ID=\"${VITUBE_BUILD_ID}\"")
+  "VITUBE_BUILD_ID=\"${VITUBE_BUILD_ID}\""
+  "VITUBE_BUILD_NUMBER=${VITUBE_BUILD_NUMBER}"
+  "VITUBE_UPDATE_REPO=\"${VITUBE_UPDATE_REPO}\"")
 
 target_compile_options(${PROJECT_NAME} PRIVATE
   -mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard

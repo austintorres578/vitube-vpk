@@ -207,6 +207,22 @@ typedef enum {
     S_ERR_NO_STREAM_DATA,
     S_SIGNIN_DENIED,
 
+    /* --- in-app updates (Version row on the Mehr tab, src/update.c) ---- */
+    S_HINT_SETTINGS_UPDATE,
+    S_CHECKING_UPDATES,
+    S_UP_TO_DATE,
+    S_UPDATE_CHECK_FAILED,
+    S_UPDATE_AVAILABLE,        /* %d = the release's build number */
+    S_UPDATE_INSTALL,
+    S_UPDATE_LATER,
+    S_INSTALLING_UPDATE,
+    S_UPDATE_FAILED,
+    S_UPDATE_INSTALLED,
+    S_RESTARTING,
+    S_RESTART_MANUALLY,
+    S_BUILD_NUMBER,            /* %d = a build number */
+    S_BUILD_LOCAL,
+
     VT_STR_COUNT
 } VtStringId;
 

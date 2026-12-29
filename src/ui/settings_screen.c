@@ -12,6 +12,7 @@
 #include "ui/login_screen.h"
 #include "ui/strings.h"
 #include "ui/ui.h"
+#include "update.h"
 #include "yt/hd_helper.h"
 #include "yt/oauth.h"
 #include "yt/region.h"
@@ -42,18 +43,84 @@ typedef enum {
     MODAL_REGION,
     MODAL_LANGUAGE,
     MODAL_SORT,
-    MODAL_CACHE
+    MODAL_CACHE,
+    MODAL_UPDATE
 } SettingsModal;
 
 #define QUALITY_HD 0
 #define QUALITY_STANDARD 1
 #define CACHE_CLEAR 0
 #define CACHE_CANCEL 1
+#define UPDATE_INSTALL 0
+#define UPDATE_LATER 1
 
 static int g_cursor;
 static int g_top;
 static SettingsModal g_modal;
 static int g_modal_cursor;
+
+/* --- in-app update ------------------------------------------------------
+ *
+ * Cross on the Version row checks the repository's latest release; a newer
+ * one opens MODAL_UPDATE, and Install there downloads, unpacks and restarts
+ * (src/update.c). Both network steps run behind the usual spinner. */
+
+static vt_update_info_t g_update;
+
+typedef struct {
+    vt_update_info_t *info;
+    volatile int *cancel;
+} UpdateTask;
+
+static int update_check_task(void *opaque) {
+    UpdateTask *task = opaque;
+    return vt_update_check(task->info, task->cancel);
+}
+
+static int update_install_task(void *opaque) {
+    UpdateTask *task = opaque;
+    return vt_update_install(task->info, task->cancel);
+}
+
+static void check_for_update(void) {
+    static volatile int cancel;
+    cancel = 0;
+    UpdateTask task = { &g_update, &cancel };
+    int ret = vt_ui_run_task(vt_str(S_CHECKING_UPDATES), update_check_task,
+                             &task, &cancel);
+    if (cancel) return;
+    if (ret < 0) {
+        vt_ui_toast(vt_str(S_UPDATE_CHECK_FAILED), vt_update_last_error(),
+                    150);
+        return;
+    }
+    if (g_update.latest_build <= vt_update_current_build()) {
+        char build[32];
+        snprintf(build, sizeof build, vt_str(S_BUILD_NUMBER),
+                 vt_update_current_build());
+        vt_ui_toast(vt_str(S_UP_TO_DATE), build, 120);
+        return;
+    }
+    g_modal = MODAL_UPDATE;
+    g_modal_cursor = UPDATE_INSTALL;
+}
+
+static void install_update(void) {
+    static volatile int cancel;
+    cancel = 0;
+    UpdateTask task = { &g_update, &cancel };
+    int ret = vt_ui_run_task(vt_str(S_INSTALLING_UPDATE), update_install_task,
+                             &task, &cancel);
+    if (ret < 0) {
+        vt_ui_toast(vt_str(S_UPDATE_FAILED), vt_update_last_error(), 180);
+        return;
+    }
+    vt_ui_toast(vt_str(S_UPDATE_INSTALLED), vt_str(S_RESTARTING), 90);
+    vt_update_relaunch();
+    /* Still here: the relaunch was refused. The new files are in place, so
+     * the next start runs the new build anyway. */
+    vt_ui_toast(vt_str(S_UPDATE_INSTALLED), vt_str(S_RESTART_MANUALLY), 240);
+}
 
 /* Read fresh every frame rather than cached: the login state changes behind
  * this screen's back (a refresh that finds the token revoked logs out on its
@@ -86,15 +153,27 @@ static const char *row_value(int row) {
                                                          : S_SORT_RECENT);
     case ROW_NETWORK:  return vt_str(http_connected() ? S_CONNECTED
                                                       : S_DISCONNECTED);
-    case ROW_VERSION:  return VITUBE_VERSION;
+    case ROW_VERSION: {
+        /* "2.0 · build 7": the number is what the updater compares. */
+        static char version[64];
+        char build[32];
+        if (vt_update_current_build() > 0)
+            snprintf(build, sizeof build, vt_str(S_BUILD_NUMBER),
+                     vt_update_current_build());
+        else
+            snprintf(build, sizeof build, "%s", vt_str(S_BUILD_LOCAL));
+        snprintf(version, sizeof version, "%s · %s", VITUBE_VERSION, build);
+        return version;
+    }
     default:           return "";
     }
 }
 
-/* Network and version are readouts, not settings — dimmed and skipped by
- * Cross, so pressing it there does not feel like a dead button. */
+/* Network is a readout, not a setting — dimmed and skipped by Cross, so
+ * pressing it there does not feel like a dead button. Version used to be
+ * one too; Cross on it now checks for updates. */
 static int row_actionable(int row) {
-    return row != ROW_NETWORK && row != ROW_VERSION;
+    return row != ROW_NETWORK;
 }
 
 int settings_screen_modal(void) {
@@ -139,6 +218,10 @@ static SettingsResult modal_commit(void) {
     if (was == MODAL_CACHE && choice == CACHE_CLEAR) {
         vt_store_clear_personal();
         return SETTINGS_RELOAD_ALL;
+    }
+    if (was == MODAL_UPDATE && choice == UPDATE_INSTALL) {
+        install_update();
+        return SETTINGS_NOTHING;
     }
     return SETTINGS_NOTHING;
 }
@@ -200,6 +283,9 @@ SettingsResult settings_screen_input(unsigned pressed, unsigned direction) {
         g_modal = MODAL_CACHE;
         g_modal_cursor = CACHE_CANCEL;
         return SETTINGS_NOTHING;
+    case ROW_VERSION:
+        check_for_update();
+        return SETTINGS_NOTHING;
     default:
         return SETTINGS_NOTHING;
     }
@@ -253,6 +339,15 @@ static void draw_modal(void) {
         };
         vt_ui_menu_draw(vt_str(S_CACHE_CONFIRM_TITLE), items, 2,
                         g_modal_cursor);
+    } else if (g_modal == MODAL_UPDATE) {
+        char title[96];
+        snprintf(title, sizeof title, vt_str(S_UPDATE_AVAILABLE),
+                 g_update.latest_build);
+        VtMenuItem items[2] = {
+            { vt_str(S_UPDATE_INSTALL), NULL, 0 },
+            { vt_str(S_UPDATE_LATER),   NULL, 0 },
+        };
+        vt_ui_menu_draw(title, items, 2, g_modal_cursor);
     }
 }
 
@@ -298,6 +393,8 @@ const char *settings_screen_hint(void) {
         return vt_str(S_HINT_SETTINGS_OPEN);
     case ROW_CACHE:
         return vt_str(S_HINT_SETTINGS_CLEAR);
+    case ROW_VERSION:
+        return vt_str(S_HINT_SETTINGS_UPDATE);
     default:
         return vt_str(S_HINT_SETTINGS_PLAIN);
     }
