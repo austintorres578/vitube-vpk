@@ -27,9 +27,26 @@
 #define IT_UA "com.google.android.youtube/21.26.364 (Linux; U; Android 11) gzip"
 
 /* The TVHTML5 context matches the OAuth token's origin (YouTube on TV) —
- * personalized browse rejects the android context with HTTP 400. */
+ * personalized browse rejects the android context with HTTP 400, and on
+ * 2026-12-29 so did player for ANDROID, IOS and VISIONOS: TVHTML5 is the
+ * only client this token is honoured on.
+ *
+ * Two versions on purpose. Browse (home feed, subscriptions, channels) keeps
+ * 7.20250120: it still browses fine at the end of 2026, and the parser is
+ * written against the renderer shapes that version gets back — a newer one
+ * may answer with layouts it does not know. A signed-in PLAYER call with it,
+ * though, came back UNPLAYABLE "The page needs to be reloaded" (errorScreen
+ * tag kabuki-reload-high-error), the answer YouTube gives a TV app it
+ * considers out of date. IT_CLIENT_TV_CURRENT carries the current version
+ * for player calls: INNERTUBE_CLIENT_VERSION from https://www.youtube.com/tv
+ * fetched with a Cobalt user agent on 2026-12-29. Refresh it from there if
+ * that error returns. */
 #define IT_TV_VERSION "7.20250120.19.00"
 #define IT_TV_UA "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version"
+#define IT_TV_CURRENT_VERSION "7.20261220.19.00"
+#define IT_TV_CURRENT_UA \
+    "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/25.lts.30.1034943-gold " \
+    "(unlike Gecko), Unknown_TV_Unknown_0/Unknown (Unknown, Unknown)"
 
 /* VISIONOS is the client that hands out an HLS manifest, which is the only
  * way to 720p that this app can serve on its own: the playlist URIs are
@@ -55,7 +72,8 @@ typedef enum {
     IT_CLIENT_ANDROID = 0,
     IT_CLIENT_TV,
     IT_CLIENT_VISIONOS,
-    IT_CLIENT_IOS
+    IT_CLIENT_IOS,
+    IT_CLIENT_TV_CURRENT  /* TVHTML5 at the current version, for player */
 } it_client_t;
 
 /* fields filter: trims list responses from ~2 MB to a few hundred KB.
@@ -120,6 +138,7 @@ static const char *client_label(it_client_t client) {
     case IT_CLIENT_TV: return "TVHTML5";
     case IT_CLIENT_VISIONOS: return "VISIONOS";
     case IT_CLIENT_IOS: return "IOS";
+    case IT_CLIENT_TV_CURRENT: return "TVHTML5/" IT_TV_CURRENT_VERSION;
     default: return "ANDROID";
     }
 }
@@ -261,6 +280,7 @@ static void log_player_response(unsigned req, it_client_t client,
         snprintf(name, sizeof name, "last_player_fail_%s.json",
                  client == IT_CLIENT_VISIONOS ? "visionos"
                  : client == IT_CLIENT_TV ? "tv"
+                 : client == IT_CLIENT_TV_CURRENT ? "tv_current"
                  : client == IT_CLIENT_IOS ? "ios" : "android");
         vt_log_save(name, data, len);
     }
@@ -304,6 +324,14 @@ static json_t *client_context(it_client_t client) {
             "userAgent", IT_IOS_UA,
             "osName", "iPhone",
             "osVersion", "18.3.2.22D82",
+            "hl", yt_region_hl(),
+            "gl", yt_region_gl());
+    if (client == IT_CLIENT_TV_CURRENT)
+        return json_pack("{s:{s:s,s:s,s:s,s:s,s:s}}",
+            "client",
+            "clientName", "TVHTML5",
+            "clientVersion", IT_TV_CURRENT_VERSION,
+            "userAgent", IT_TV_CURRENT_UA,
             "hl", yt_region_hl(),
             "gl", yt_region_gl());
     if (client == IT_CLIENT_TV)
@@ -361,6 +389,10 @@ static int it_call(const char *endpoint, const char *fields,
         headers[n++] = "User-Agent: " IT_VISION_UA;
         headers[n++] = "Origin: https://www.youtube.com";
         if (g_visitor_header[0]) headers[n++] = g_visitor_header;
+    } else if (client == IT_CLIENT_TV_CURRENT) {
+        headers[n++] = "X-Youtube-Client-Name: 7";
+        headers[n++] = "X-Youtube-Client-Version: " IT_TV_CURRENT_VERSION;
+        headers[n++] = "User-Agent: " IT_TV_CURRENT_UA;
     } else if (client == IT_CLIENT_IOS) {
         headers[n++] = "X-Youtube-Client-Name: 5";
         headers[n++] = "X-Youtube-Client-Version: " IT_IOS_VERSION;
@@ -764,21 +796,9 @@ int yt_hls_manifest(const char *video_id, volatile int *cancel,
         if (!g_visitor_header[0]) break;
     }
 
-    /* "Sign in to confirm you're not a bot" is YouTube asking for exactly
-     * what a signed-in user has: try once more with the account's token.
-     * Whether YouTube honours the TV device token on this client is what
-     * this attempt finds out (see the log line it leaves). If it fails at
-     * the HTTP level, the viewer still sees YouTube's own reason from the
-     * anonymous answer rather than a bare "HTTP 400". */
-    if (login_required && yt_oauth_logged_in() && !(cancel && *cancel)) {
-        char anon_error[sizeof g_last_error];
-        snprintf(anon_error, sizeof anon_error, "%s", g_last_error);
-        int ret = hls_attempt(video_id, 1, cancel, url_out, url_cap,
-                              &login_required, "signed in");
-        if (ret == 0) return 0;
-        if (ret < 0)
-            snprintf(g_last_error, sizeof g_last_error, "%s", anon_error);
-    }
+    /* No signed-in retry here: VISIONOS answers the TV device token with
+     * HTTP 400 INVALID_ARGUMENT (measured 2026-12-29, every time). */
+    (void)login_required;
     return -1;
 }
 
@@ -986,7 +1006,86 @@ typedef struct {
     const char *label;
     it_client_t client;
     int with_auth;
+    /* signatureTimestamp to send in playbackContext, 0 = none. A real TV
+     * player sends the one baked into its player JS, and YouTube issues its
+     * signature ciphers for that player version. */
+    int sts;
 } probe_case_t;
+
+/* %XX-decode src into out (also '+' -> ' '). */
+static void percent_decode(const char *src, size_t len, char *out,
+                           size_t cap) {
+    size_t o = 0;
+    for (size_t i = 0; i < len && o + 1 < cap; i++) {
+        if (src[i] == '%' && i + 2 < len) {
+            char hex[3] = { src[i + 1], src[i + 2], 0 };
+            out[o++] = (char)strtol(hex, NULL, 16);
+            i += 2;
+        } else {
+            out[o++] = src[i] == '+' ? ' ' : src[i];
+        }
+    }
+    out[o] = '\0';
+}
+
+/* Whether a stream URL carries the throttling parameter n, which a client
+ * must transform with the player JS's n function before using the URL. */
+static int url_has_n(const char *url) {
+    return strstr(url, "?n=") || strstr(url, "&n=");
+}
+
+/* Describes how the links in a streamingData object are protected: for each
+ * list, how many carry n, and for the first ciphered entry, which fields
+ * its signatureCipher holds. This decides what playback would need: plain
+ * URLs without n need nothing; n alone needs the n function; a cipher needs
+ * the signature function as well — both live in the player JS. */
+static void describe_link_protection(unsigned req, json_t *sd) {
+    const char *lists[] = { "formats", "adaptiveFormats" };
+    for (int l = 0; l < 2; l++) {
+        int with_n = 0, total = 0;
+        int logged_cipher = 0;
+        size_t i;
+        json_t *f;
+        json_array_foreach(json_object_get(sd, lists[l]), i, f) {
+            total++;
+            const char *url = json_string_value(json_object_get(f, "url"));
+            const char *sc =
+                json_string_value(json_object_get(f, "signatureCipher"));
+            if (!sc) sc = json_string_value(json_object_get(f, "cipher"));
+            if (url && url_has_n(url)) with_n++;
+            if (!url && sc) {
+                /* signatureCipher is itself a query string: s, sp, url. */
+                char *decoded = malloc(YT_URL_MAX);
+                const char *u = strstr(sc, "url=");
+                if (decoded && u) {
+                    size_t ulen = strcspn(u + 4, "&");
+                    percent_decode(u + 4, ulen, decoded, YT_URL_MAX);
+                    if (url_has_n(decoded)) with_n++;
+                }
+                if (!logged_cipher) {
+                    const char *s = strstr(sc, "s=");
+                    vt_log("req#%u   %s: first cipher itag=%d mime=%s "
+                           "fields[s=%d sp=%s url=%d] s_len=%u url_has_n=%d",
+                           req, lists[l],
+                           (int)json_integer_value(json_object_get(f, "itag")),
+                           LOGSTR(json_string_value(
+                               json_object_get(f, "mimeType"))),
+                           s != NULL,
+                           strstr(sc, "sp=sig") ? "sig"
+                           : strstr(sc, "sp=") ? "other" : "none",
+                           u != NULL,
+                           s ? (unsigned)strcspn(s + 2, "&") : 0u,
+                           decoded && u ? url_has_n(decoded) : -1);
+                    logged_cipher = 1;
+                }
+                free(decoded);
+            }
+        }
+        if (total)
+            vt_log("req#%u   %s: %d entries, %d carry the n parameter", req,
+                   lists[l], total, with_n);
+    }
+}
 
 void yt_player_probe(const char *video_id, volatile int *cancel) {
     if (g_probe_done || !video_id) return;
@@ -994,12 +1093,15 @@ void yt_player_probe(const char *video_id, volatile int *cancel) {
     int signed_in = yt_oauth_logged_in();
     vt_log("probe %s: ===== playback probe (signed_in=%d) =====", video_id,
            signed_in);
+    /* 2026-12-29 run: VISIONOS, IOS and ANDROID all answered the TV token
+     * with HTTP 400, and IOS anonymous with LOGIN_REQUIRED, so they are
+     * gone. TVHTML5 is the one client that accepted the token (logged_in=1)
+     * and only refused because its version was out of date. 20802 is the
+     * signatureTimestamp of the TV player JS current on that date
+     * (/s/player/e03ac44d/tv-player-ias.vflset). */
     static const probe_case_t cases[] = {
-        { "VISIONOS signed-in", IT_CLIENT_VISIONOS, 1 },
-        { "IOS signed-in", IT_CLIENT_IOS, 1 },
-        { "TVHTML5 signed-in", IT_CLIENT_TV, 1 },
-        { "ANDROID signed-in", IT_CLIENT_ANDROID, 1 },
-        { "IOS anonymous", IT_CLIENT_IOS, 0 },
+        { "TVHTML5 signed-in", IT_CLIENT_TV_CURRENT, 1, 0 },
+        { "TVHTML5 signed+sts", IT_CLIENT_TV_CURRENT, 1, 20802 },
     };
     char summary[(int)(sizeof cases / sizeof cases[0])][128];
     int count = 0;
@@ -1011,13 +1113,20 @@ void yt_player_probe(const char *video_id, volatile int *cancel) {
                      "%-20s skipped (not signed in)", pc->label);
             continue;
         }
-        json_t *body = pc->client == IT_CLIENT_VISIONOS
-            ? json_pack("{s:s,s:b,s:b,s:{s:{s:s}}}", "videoId", video_id,
-                        "contentCheckOk", 1, "racyCheckOk", 1,
-                        "playbackContext", "contentPlaybackContext",
-                        "html5Preference", "HTML5_PREF_WANTS")
-            : json_pack("{s:s,s:b,s:b}", "videoId", video_id,
-                        "contentCheckOk", 1, "racyCheckOk", 1);
+        json_t *body;
+        if (pc->client == IT_CLIENT_VISIONOS)
+            body = json_pack("{s:s,s:b,s:b,s:{s:{s:s}}}", "videoId", video_id,
+                             "contentCheckOk", 1, "racyCheckOk", 1,
+                             "playbackContext", "contentPlaybackContext",
+                             "html5Preference", "HTML5_PREF_WANTS");
+        else if (pc->sts)
+            body = json_pack("{s:s,s:b,s:b,s:{s:{s:i}}}", "videoId", video_id,
+                             "contentCheckOk", 1, "racyCheckOk", 1,
+                             "playbackContext", "contentPlaybackContext",
+                             "signatureTimestamp", pc->sts);
+        else
+            body = json_pack("{s:s,s:b,s:b}", "videoId", video_id,
+                             "contentCheckOk", 1, "racyCheckOk", 1);
         vt_log("probe %s: --- case %s ---", video_id, pc->label);
         http_buf_t buf = {0};
         unsigned req = g_req_seq + 1; /* it_call numbers it next */
@@ -1047,6 +1156,7 @@ void yt_player_probe(const char *video_id, volatile int *cancel) {
                          json_object_get(f, "cipher")) ciphered++;
             }
         }
+        if (sd) describe_link_protection(req, sd);
         int hls_works = hls ? probe_hls(req, hls, cancel) : 0;
         int direct_works = plain ? probe_direct(req, sd, cancel) : 0;
         snprintf(summary[count++], sizeof summary[0],
