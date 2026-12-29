@@ -61,6 +61,22 @@ target_compile_options(vitube_jansson PRIVATE
   -mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard -fno-pic
   $<$<CONFIG:Release>:-O2> -Wno-format-truncation)
 
+# QuickJS runs YouTube's TV player script to solve the n challenge on stream
+# links (src/yt/jsn.c). Vendored engine core only; see external/quickjs/VITUBE.md.
+file(READ external/quickjs/VERSION VITUBE_QUICKJS_VERSION)
+string(STRIP "${VITUBE_QUICKJS_VERSION}" VITUBE_QUICKJS_VERSION)
+add_library(vitube_quickjs STATIC
+  external/quickjs/quickjs.c external/quickjs/libregexp.c
+  external/quickjs/libunicode.c external/quickjs/cutils.c
+  external/quickjs/dtoa.c)
+target_include_directories(vitube_quickjs PUBLIC external/quickjs)
+target_compile_definitions(vitube_quickjs PRIVATE
+  _GNU_SOURCE "CONFIG_VERSION=\"${VITUBE_QUICKJS_VERSION}\""
+  "alloca=__builtin_alloca")
+target_compile_options(vitube_quickjs PRIVATE
+  -mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard -fno-pic -fwrapv
+  $<$<CONFIG:Release>:-O2> -w)
+
 add_executable(${PROJECT_NAME}
   src/main.c
   src/log.c
@@ -96,6 +112,8 @@ add_executable(${PROJECT_NAME}
   src/ui/strings_fr.c
   src/ui/login_screen.c
   src/update.c
+  src/yt/jsn.c
+  src/yt/tvplayer.c
 )
 
 target_include_directories(${PROJECT_NAME} PRIVATE
@@ -148,6 +166,7 @@ target_link_libraries(${PROJECT_NAME}
   VitaHttps::VitaHttps
   vitube_avformat vitube_avcodec vitube_avutil
   vitube_jansson
+  vitube_quickjs
   SceVideodec_stub SceCodecEngine_stub SceAudiodec_stub
   SceGxm_stub SceAppMgr_stub SceAppUtil_stub SceCommonDialog_stub SceIme_stub
   SceTouch_stub

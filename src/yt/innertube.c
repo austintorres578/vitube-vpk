@@ -11,7 +11,9 @@
 #include "net/http.h"
 #include "yt/oauth.h"
 #include "yt/parse.h"
+#include "yt/jsn.h"
 #include "yt/region.h"
+#include "yt/tvplayer.h"
 #include "ui/strings.h"
 
 #define IT_BASE "https://youtubei.googleapis.com/youtubei/v1/"
@@ -43,10 +45,10 @@
  * that error returns. */
 #define IT_TV_VERSION "7.20250120.19.00"
 #define IT_TV_UA "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version"
+/* Fallback only: the version normally comes from the TV page at run time
+ * (yt/tvplayer.c), so an update of the TV app does not break playback. */
 #define IT_TV_CURRENT_VERSION "7.20261220.19.00"
-#define IT_TV_CURRENT_UA \
-    "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/25.lts.30.1034943-gold " \
-    "(unlike Gecko), Unknown_TV_Unknown_0/Unknown (Unknown, Unknown)"
+#define IT_TV_CURRENT_UA YT_TVPLAYER_UA
 
 /* VISIONOS is the client that hands out an HLS manifest, which is the only
  * way to 720p that this app can serve on its own: the playlist URIs are
@@ -83,6 +85,10 @@ typedef enum {
 #define IT_LIST_FIELDS "contents,continuationContents"
 
 static char g_last_error[96];
+
+/* The TV app version player calls go out with: the TV page's, once read
+ * (resolve_tv_signed_in), the fallback until then. */
+static char g_tv_current_version[32] = IT_TV_CURRENT_VERSION;
 
 /* YouTube answers a player request from an unknown visitor with
  * LOGIN_REQUIRED — even from a residential IP — but every InnerTube response
@@ -138,7 +144,7 @@ static const char *client_label(it_client_t client) {
     case IT_CLIENT_TV: return "TVHTML5";
     case IT_CLIENT_VISIONOS: return "VISIONOS";
     case IT_CLIENT_IOS: return "IOS";
-    case IT_CLIENT_TV_CURRENT: return "TVHTML5/" IT_TV_CURRENT_VERSION;
+    case IT_CLIENT_TV_CURRENT: return "TVHTML5/current";
     default: return "ANDROID";
     }
 }
@@ -330,7 +336,7 @@ static json_t *client_context(it_client_t client) {
         return json_pack("{s:{s:s,s:s,s:s,s:s,s:s}}",
             "client",
             "clientName", "TVHTML5",
-            "clientVersion", IT_TV_CURRENT_VERSION,
+            "clientVersion", g_tv_current_version,
             "userAgent", IT_TV_CURRENT_UA,
             "hl", yt_region_hl(),
             "gl", yt_region_gl());
@@ -378,6 +384,7 @@ static int it_call(const char *endpoint, const char *fields,
     }
 
     const char *headers[8];
+    char tv_version_header[64];
     int n = 0;
     if (client == IT_CLIENT_TV) {
         headers[n++] = "X-Youtube-Client-Name: 7";
@@ -391,7 +398,9 @@ static int it_call(const char *endpoint, const char *fields,
         if (g_visitor_header[0]) headers[n++] = g_visitor_header;
     } else if (client == IT_CLIENT_TV_CURRENT) {
         headers[n++] = "X-Youtube-Client-Name: 7";
-        headers[n++] = "X-Youtube-Client-Version: " IT_TV_CURRENT_VERSION;
+        snprintf(tv_version_header, sizeof tv_version_header,
+                 "X-Youtube-Client-Version: %s", g_tv_current_version);
+        headers[n++] = tv_version_header;
         headers[n++] = "User-Agent: " IT_TV_CURRENT_UA;
     } else if (client == IT_CLIENT_IOS) {
         headers[n++] = "X-Youtube-Client-Name: 5";
@@ -802,8 +811,112 @@ int yt_hls_manifest(const char *video_id, volatile int *cancel,
     return -1;
 }
 
+/* Whether a stream URL still carries an n parameter. */
+static int url_carries_n(const char *url) {
+    const char *q = strchr(url, '?');
+    for (const char *p = q; p; p = strchr(p + 1, '&'))
+        if (p[1] == 'n' && p[2] == '=') return 1;
+    return 0;
+}
+
+/* The value of a URL's n parameter ("" if none), cut to cap. */
+static void url_n_value(const char *url, char *out, size_t cap) {
+    out[0] = '\0';
+    const char *q = strchr(url, '?');
+    for (const char *p = q; p; p = strchr(p + 1, '&')) {
+        if (p[1] != 'n' || p[2] != '=') continue;
+        const char *v = p + 3;
+        size_t n = strcspn(v, "&");
+        if (n >= cap) n = cap - 1;
+        memcpy(out, v, n);
+        out[n] = '\0';
+        return;
+    }
+}
+
+/* Signed in: the TV client at the current TV app version, with the current
+ * player's signatureTimestamp. Measured 2026-12-29 on the console's network,
+ * where ANDROID, IOS and VISIONOS all got "Sign in to confirm you're not a
+ * bot": this was the one request answered OK. Its progressive link carries
+ * an n challenge, solved with the same player (jsn.c); a link left unsolved
+ * is refused by googlevideo with 403, so it is dropped rather than tried.
+ * 0 with formats on success; <0 or no formats sends the caller on to the
+ * other clients. */
+static int resolve_tv_signed_in(const char *video_id, volatile int *cancel,
+                                yt_stream_t *out) {
+    yt_tvplayer_t tv;
+    memset(&tv, 0, sizeof tv);
+    if (yt_tvplayer_get(&tv, cancel) == 0 && tv.client_version[0])
+        snprintf(g_tv_current_version, sizeof g_tv_current_version, "%s",
+                 tv.client_version);
+    if (cancel && *cancel) return -1;
+    vt_log("resolve %s: signed-in TV route (client %s, player %s, sts=%d, "
+           "script=%d)", video_id, g_tv_current_version,
+           tv.player_id[0] ? tv.player_id : "?", tv.sts, tv.have_js);
+
+    json_t *body = json_pack("{s:s,s:b,s:b}", "videoId", video_id,
+                             "contentCheckOk", 1, "racyCheckOk", 1);
+    if (tv.sts > 0)
+        json_object_set_new(body, "playbackContext",
+            json_pack("{s:{s:i}}", "contentPlaybackContext",
+                      "signatureTimestamp", tv.sts));
+    http_buf_t buf = {0};
+    int ret = it_call("player", NULL, body, 1, IT_CLIENT_TV_CURRENT, cancel,
+                      &buf);
+    if (ret == 0) ret = yt_parse_player(buf.data, buf.len, out);
+    http_buf_free(&buf);
+    if (ret < 0 || (cancel && *cancel)) return -1;
+    if (out->is_live || out->format_count == 0) return 0;
+
+    /* The links with a challenge, and each one's n before solving: the
+     * solver leaves a link it could not solve exactly as it was, so an
+     * unchanged n means unsolved. */
+    char *urls[YT_FORMATS_MAX];
+    int slot[YT_FORMATS_MAX];
+    char before[YT_FORMATS_MAX][96];
+    int with_n = 0;
+    for (int i = 0; i < out->format_count; i++) {
+        if (!url_carries_n(out->formats[i].url)) continue;
+        url_n_value(out->formats[i].url, before[with_n], sizeof before[0]);
+        slot[with_n] = i;
+        urls[with_n++] = out->formats[i].url;
+    }
+    if (with_n == 0) return 0;
+    int solved = -1;
+    if (tv.have_js)
+        solved = yt_jsn_solve(tv.js_path, tv.player_id, urls, with_n,
+                              YT_URL_MAX, cancel);
+    int usable[YT_FORMATS_MAX];
+    for (int i = 0; i < out->format_count; i++) usable[i] = 1;
+    for (int j = 0; j < with_n; j++) {
+        char now[96];
+        url_n_value(urls[j], now, sizeof now);
+        if (strcmp(now, before[j]) == 0) usable[slot[j]] = 0;
+    }
+    int keep = 0;
+    for (int i = 0; i < out->format_count; i++) {
+        if (!usable[i]) continue;
+        if (keep != i) out->formats[keep] = out->formats[i];
+        keep++;
+    }
+    vt_log("resolve %s: n challenge on %d link(s), solver returned %d, "
+           "%d of %d formats kept", video_id, with_n, solved, keep,
+           out->format_count);
+    out->format_count = keep;
+    out->selected = 0;
+    return 0;
+}
+
 int yt_resolve_stream(const char *video_id, volatile int *cancel,
                       yt_stream_t *out) {
+    if (yt_oauth_logged_in()) {
+        int tv = resolve_tv_signed_in(video_id, cancel, out);
+        if (cancel && *cancel) return -1;
+        if (tv == 0 && (out->format_count > 0 || out->is_live)) return 0;
+        vt_log("resolve %s: signed-in TV route gave no playable link "
+               "(ret=%d, status=%s), trying the other clients", video_id, tv,
+               out->playability);
+    }
     /* Same seeding rule as yt_hls_manifest: a fresh process's first player
      * request comes back LOGIN_REQUIRED ("Sign in to confirm you're not a
      * bot") but carries the visitorData that it_call() latches onto. Repeat
@@ -1091,6 +1204,10 @@ void yt_player_probe(const char *video_id, volatile int *cancel) {
     if (g_probe_done || !video_id) return;
     g_probe_done = 1;
     int signed_in = yt_oauth_logged_in();
+    /* The timestamp case uses the current player's value when it is known. */
+    yt_tvplayer_t tvp;
+    memset(&tvp, 0, sizeof tvp);
+    int live_sts = yt_tvplayer_get(&tvp, cancel) == 0 ? tvp.sts : 0;
     vt_log("probe %s: ===== playback probe (signed_in=%d) =====", video_id,
            signed_in);
     /* 2026-12-29 run: VISIONOS, IOS and ANDROID all answered the TV token
@@ -1123,7 +1240,7 @@ void yt_player_probe(const char *video_id, volatile int *cancel) {
             body = json_pack("{s:s,s:b,s:b,s:{s:{s:i}}}", "videoId", video_id,
                              "contentCheckOk", 1, "racyCheckOk", 1,
                              "playbackContext", "contentPlaybackContext",
-                             "signatureTimestamp", pc->sts);
+                             "signatureTimestamp", live_sts > 0 ? live_sts : pc->sts);
         else
             body = json_pack("{s:s,s:b,s:b}", "videoId", video_id,
                              "contentCheckOk", 1, "racyCheckOk", 1);
